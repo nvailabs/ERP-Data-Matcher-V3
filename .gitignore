@@ -1,0 +1,66 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# IDE settings
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
+
+# Confidential company data
+data/
+uploads/
+downloads/
+reports/
+logs/
+backups/
+temp/
+tmp/
+
+# Excel and data files
+*.xlsx
+*.xlsm
+*.xls
+*.csv
+*.xlsb
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Backup files
+*.bak
+*.bak.*
+*.backup
+*.backup.*
+*.log
+
+# Packaging
+build/
+dist/
+*.egg-info/

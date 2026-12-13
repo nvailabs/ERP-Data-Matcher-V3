@@ -1,0 +1,81 @@
+
+# ==========================================================
+# ERP MATCHER - STREAMLIT CONFIGURATION
+# ==========================================================
+
+
+# ==========================================================
+# 1. APPLICATION THEME
+# ==========================================================
+
+[theme]
+
+base = "dark"
+
+primaryColor = "#22C55E"
+
+backgroundColor = "#0D1117"
+
+secondaryBackgroundColor = "#161B22"
+
+textColor = "#F0F6FC"
+
+font = "sans serif"
+
+
+# ==========================================================
+# 2. SERVER CONFIGURATION
+# ==========================================================
+
+[server]
+
+address = "127.0.0.1"
+
+port = 8501
+
+headless = true
+
+maxUploadSize = 200
+
+maxMessageSize = 200
+
+enableCORS = true
+
+enableXsrfProtection = true
+
+runOnSave = true
+
+fileWatcherType = "auto"
+
+
+# ==========================================================
+# 3. BROWSER CONFIGURATION
+# ==========================================================
+
+[browser]
+
+gatherUsageStats = false
+
+serverAddress = "127.0.0.1"
+
+serverPort = 8501
+
+
+# ==========================================================
+# 4. CLIENT CONFIGURATION
+# ==========================================================
+
+[client]
+
+toolbarMode = "minimal"
+
+
+# ==========================================================
+# 5. LOGGING CONFIGURATION
+# ==========================================================
+
+[logger]
+
+level = "info"
+
+messageFormat = "%(asctime)s %(levelname)s %(message)s"
