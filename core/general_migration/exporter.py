@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import posixpath
 
 from copy import copy, deepcopy
 from dataclasses import dataclass
@@ -67,6 +68,8 @@ from core.general_migration.validator import (
     authorize_general_migration_export,
     get_excel_cell_error,
     strict_values_equal,
+    numeric_requires_lossless_text,
+    get_lossless_numeric_text,
 )
 
 
@@ -74,7 +77,7 @@ from core.general_migration.validator import (
 # 1. CONSTANTS
 # ==========================================================
 
-EXPORTER_VERSION = "1.0.1"
+EXPORTER_VERSION = "1.0.3"
 
 EXCEL_MIME_TYPE = (
     "application/vnd.openxmlformats-officedocument."
@@ -566,13 +569,9 @@ def validate_xml_elements(
 ) -> None:
 
     try:
-
-        root = ElementTree.fromstring(
-            xml_content
-        )
+        root = ElementTree.fromstring(xml_content)
 
     except ElementTree.ParseError as exc:
-
         raise GeneralMigrationExportError(
             "Invalid template XML structure."
         ) from exc
@@ -581,35 +580,57 @@ def validate_xml_elements(
         "{" + SPREADSHEET_XML_NAMESPACE + "}"
     )
 
+    workbook_root = expected_prefix + "workbook"
+
+    supported_workbook_metadata = {
+        (
+            "{http://schemas.openxmlformats.org/"
+            "markup-compatibility/2006}"
+            "AlternateContent"
+        ),
+        (
+            "{http://schemas.microsoft.com/office/"
+            "spreadsheetml/2014/revision}"
+            "revisionPtr"
+        ),
+        expected_prefix + "extLst",
+    }
+
     for child in root:
 
-        if not child.tag.startswith(
-            expected_prefix
+        if (
+            root.tag == workbook_root
+            and child.tag in supported_workbook_metadata
         ):
+            # Original workbook.xml is preserved by
+            # preserve_original_workbook_xml().
+            continue
+
+        if not child.tag.startswith(expected_prefix):
 
             raise GeneralMigrationExportError(
-                "Unsupported template XML namespace."
+                "Unsupported template XML namespace: "
+                + child.tag
             )
 
-        if local_xml_name(child.tag) not in (
-            allowed_elements
-        ):
+        if local_xml_name(child.tag) not in allowed_elements:
 
             raise GeneralMigrationExportError(
-                "Template contains an unsupported "
-                "Excel structure."
+                "Unsupported template XML structure: "
+                + local_xml_name(child.tag)
             )
 
-    for element in root.iter():
+        for element in child.iter():
 
-        if local_xml_name(element.tag) in (
-            "extLst",
-            "AlternateContent",
-        ):
+            if local_xml_name(element.tag) in (
+                "extLst",
+                "AlternateContent",
+            ):
 
-            raise GeneralMigrationExportError(
-                "Unsupported workbook extensions detected."
-            )
+                raise GeneralMigrationExportError(
+                    "Unsupported workbook extension: "
+                    + local_xml_name(element.tag)
+                )
 
 
 def validate_template_package(
@@ -1211,27 +1232,24 @@ def select_output_number_format(
     value = source_cell.value
 
     if isinstance(value, str):
-
         return "@"
 
     if isinstance(value, bool):
-
         return "General"
 
-    if isinstance(value, datetime):
+    if numeric_requires_lossless_text(value):
+        return "@"
 
+    if isinstance(value, datetime):
         return "yyyy-mm-dd hh:mm:ss.000"
 
     if isinstance(value, date):
-
         return "yyyy-mm-dd"
 
     if isinstance(value, time):
-
         return "hh:mm:ss.000"
 
     if isinstance(value, timedelta):
-
         return "[h]:mm:ss.000"
 
     return source_cell.number_format
@@ -1246,50 +1264,41 @@ def write_migrated_cell(
     source_cell: CellData,
 ) -> None:
 
-    if isinstance(
-        destination_cell,
-        MergedCell,
-    ):
-
+    if isinstance(destination_cell, MergedCell):
         raise GeneralMigrationExportError(
             "Cannot write into a merged destination cell."
         )
 
     if destination_cell.value is not None:
-
         raise GeneralMigrationExportError(
             "Destination cell already contains data."
         )
 
-    safety_error = get_excel_cell_error(
-        source_cell
-    )
+    safety_error = get_excel_cell_error(source_cell)
 
     if safety_error is not None:
-
         raise GeneralMigrationExportError(
             "Migrated cell failed Excel safety validation."
         )
 
     if source_cell.is_blank:
-
         return
 
     value = source_cell.value
 
+    # Preserve precision-sensitive numeric values
+    # without rounding or truncating their digits.
+
+    if numeric_requires_lossless_text(value):
+        value = get_lossless_numeric_text(value)
+
     destination_cell.value = value
 
     if isinstance(value, str):
-
-        # Explicitly preserve formula-like and
-        # error-like strings as ordinary text.
-
         destination_cell.data_type = "s"
 
     destination_cell.number_format = (
-        select_output_number_format(
-            source_cell
-        )
+        select_output_number_format(source_cell)
     )
 
 
@@ -1475,7 +1484,6 @@ def verify_serialized_cell(
     if expected_cell.is_blank:
 
         if actual_cell.value is not None:
-
             raise GeneralMigrationExportError(
                 f"Expected blank cell changed at {address}."
             )
@@ -1483,48 +1491,55 @@ def verify_serialized_cell(
         return
 
     if actual_cell.data_type in ("f", "e"):
-
         raise GeneralMigrationExportError(
             f"Unexpected formula or error at {address}."
         )
 
-    if not serialized_values_equal(
-        expected_cell.value,
-        actual_cell.value,
-    ):
+    expected_value = expected_cell.value
 
-        raise GeneralMigrationExportError(
-            f"Serialized value mismatch at {address}."
+    if numeric_requires_lossless_text(expected_value):
+
+        expected_text = get_lossless_numeric_text(
+            expected_value
         )
 
-    if isinstance(
-        expected_cell.value,
-        str,
-    ):
-
-        if actual_cell.data_type != "s":
-
+        if (
+            type(actual_cell.value) is not str
+            or actual_cell.data_type != "s"
+            or actual_cell.value != expected_text
+        ):
             raise GeneralMigrationExportError(
-                f"Text data type changed at {address}."
+                "Lossless numeric representation "
+                f"mismatch at {address}."
             )
 
-    elif isinstance(
-        expected_cell.value,
-        bool,
-    ):
+    else:
 
-        if actual_cell.data_type != "b":
-
+        if not serialized_values_equal(
+            expected_value,
+            actual_cell.value,
+        ):
             raise GeneralMigrationExportError(
-                f"Boolean data type changed at {address}."
+                f"Serialized value mismatch at {address}."
             )
+
+        if isinstance(expected_value, str):
+
+            if actual_cell.data_type != "s":
+                raise GeneralMigrationExportError(
+                    f"Text data type changed at {address}."
+                )
+
+        elif isinstance(expected_value, bool):
+
+            if actual_cell.data_type != "b":
+                raise GeneralMigrationExportError(
+                    f"Boolean data type changed at {address}."
+                )
 
     if actual_cell.number_format != (
-        select_output_number_format(
-            expected_cell
-        )
+        select_output_number_format(expected_cell)
     ):
-
         raise GeneralMigrationExportError(
             f"Output number format changed at {address}."
         )
@@ -1942,6 +1957,151 @@ def verify_output_record_boundary(
 # 24. MAIN EXPORT FUNCTION
 # ==========================================================
 
+def get_workbook_relationships(archive):
+    """
+    Resolve workbook relationship identities so that
+    original workbook.xml is never restored against
+    incompatible relationship targets.
+    """
+
+    root = ElementTree.fromstring(
+        archive.read("xl/_rels/workbook.xml.rels")
+    )
+
+    relationships = {}
+
+    for element in root:
+
+        identifier = element.attrib.get("Id")
+        target = element.attrib.get("Target", "")
+        relationship_type = element.attrib.get("Type")
+        mode = element.attrib.get("TargetMode", "Internal")
+
+        if not identifier or identifier in relationships:
+            raise GeneralMigrationExportError(
+                "Invalid workbook relationship identity."
+            )
+
+        if mode == "External":
+            normalized_target = target
+
+        elif target.startswith("/"):
+            normalized_target = posixpath.normpath(
+                target.lstrip("/")
+            )
+
+        else:
+            normalized_target = posixpath.normpath(
+                posixpath.join("xl", target)
+            )
+
+        relationships[identifier] = (
+            relationship_type,
+            normalized_target,
+            mode,
+        )
+
+    return relationships
+
+
+def preserve_original_workbook_xml(
+    original_content: bytes,
+    generated_content: bytes,
+) -> bytes:
+    """
+    Preserve original workbook-level compatibility
+    and revision metadata without copying stale
+    worksheet data into the generated workbook.
+    """
+
+    xml_path = "xl/workbook.xml"
+
+    relationship_namespace = (
+        "{http://schemas.openxmlformats.org/"
+        "officeDocument/2006/relationships}"
+    )
+
+    with ZipFile(BytesIO(original_content)) as original:
+
+        original_xml = original.read(xml_path)
+        root = ElementTree.fromstring(original_xml)
+
+        original_relationships = (
+            get_workbook_relationships(original)
+        )
+
+        referenced_ids = {
+            value
+            for element in root.iter()
+            for name, value in element.attrib.items()
+            if name.startswith(relationship_namespace)
+        }
+
+    with ZipFile(BytesIO(generated_content)) as generated:
+
+        generated_relationships = (
+            get_workbook_relationships(generated)
+        )
+
+        for identifier in referenced_ids:
+
+            expected = original_relationships.get(
+                identifier
+            )
+
+            actual = generated_relationships.get(
+                identifier
+            )
+
+            if expected is None or expected != actual:
+                raise GeneralMigrationExportError(
+                    "Workbook relationships changed. "
+                    "Original workbook metadata cannot "
+                    "be restored safely."
+                )
+
+            if (
+                actual[2] != "External"
+                and actual[1] not in generated.namelist()
+            ):
+                raise GeneralMigrationExportError(
+                    "Required workbook relationship "
+                    "target is missing."
+                )
+
+        with BytesIO() as stream:
+
+            with ZipFile(stream, "w") as output:
+
+                for member in generated.infolist():
+
+                    content = (
+                        original_xml
+                        if member.filename == xml_path
+                        else generated.read(member.filename)
+                    )
+
+                    output.writestr(member, content)
+
+            result = stream.getvalue()
+
+    if len(result) > MAX_OUTPUT_SIZE_BYTES:
+        raise GeneralMigrationExportError(
+            "Generated workbook exceeds output size limit."
+        )
+
+    validate_workbook_package(result)
+
+    with ZipFile(BytesIO(result)) as verified:
+
+        if verified.read(xml_path) != original_xml:
+            raise GeneralMigrationExportError(
+                "Original workbook XML preservation failed."
+            )
+
+    return result
+
+
 def export_general_migration(
     source_content: bytes,
     template_content: bytes,
@@ -2166,6 +2326,11 @@ def export_general_migration(
 
         output_content = save_workbook_bytes(
             workbook
+        )
+
+        output_content = preserve_original_workbook_xml(
+            template_content,
+            output_content,
         )
 
     # ------------------------------------------------------

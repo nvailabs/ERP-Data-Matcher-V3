@@ -59,6 +59,9 @@ from core.general_migration.excel_reader import (
 
 from core.general_migration.validator import (
     REQUIRED_INTEGRITY_CHECKS,
+    numeric_requires_lossless_text,
+    get_excel_numeric_precision_warning,
+    get_lossless_numeric_text,
 )
 
 
@@ -66,7 +69,7 @@ from core.general_migration.validator import (
 # 1. CONSTANTS
 # ==========================================================
 
-REPORT_VERSION = "1.0.0"
+REPORT_VERSION = "1.0.1"
 
 MAX_REPORT_CELLS = 5_000_000
 
@@ -75,6 +78,8 @@ MAX_REPORT_SIZE_BYTES = 200 * 1024 * 1024
 OVERFLOW_CHUNK_SIZE = 30_000
 
 OVERFLOW_SHEET_NAME = "Report Text Overflow"
+
+NUMERIC_REPRESENTATION_SHEET = "Numeric Representation"
 
 HEADER_COLOR = "164B35"
 
@@ -603,6 +608,45 @@ def build_summary_table(
          "are intentionally included."),
     )
 
+    numeric_summary = (
+        get_numeric_representation_summary(result)
+    )
+
+    rows += (
+        (
+            "Total Numeric Cells",
+            numeric_summary["total_numeric_cells"],
+        ),
+        (
+            "Ordinary Numeric Cells",
+            numeric_summary["ordinary_numeric_cells"],
+        ),
+        (
+            "Numeric Cells Exported as Text",
+            numeric_summary["numeric_as_text_cells"],
+        ),
+        (
+            "Numeric Representation Affected Columns",
+            numeric_summary["affected_destination_columns"],
+        ),
+        (
+            "Numeric Representation Affected Records",
+            numeric_summary["affected_records"],
+        ),
+        (
+            "Numeric Representation Policy",
+            "Precision-sensitive numeric values are "
+            "preserved using verified text representation. "
+            "No intentional numeric rounding, truncation "
+            "or record removal is performed.",
+        ),
+        (
+            "Numeric ERPNext Compatibility",
+            "ERPNext numeric field conversion and field "
+            "precision require import acceptance testing.",
+        ),
+    )
+
     return ReportTable(
         sheet_name="Summary",
         headers=("Parameter", "Value"),
@@ -1013,6 +1057,373 @@ def build_row_alignment_table(
 # 14. BUILD ALL REPORT TABLES
 # ==========================================================
 
+def get_numeric_type_name(value) -> str:
+    """Return the original numeric model type."""
+
+    names = {
+        "int": "Integer",
+        "float": "Float",
+        "Decimal": "Decimal",
+    }
+
+    return names.get(
+        type(value).__name__,
+        type(value).__name__,
+    )
+
+
+def get_numeric_representation_summary(
+    result: GeneralMigrationResult,
+) -> dict[str, int]:
+    """
+    Count all populated numerical values.
+
+    Booleans and original text identifiers are not
+    counted as ordinary numeric cells.
+    """
+
+    numeric_cells = 0
+    numeric_as_text = 0
+    affected_columns = set()
+    affected_records = 0
+
+    for record in result.records:
+
+        record_affected = False
+
+        for cell, relationship in zip(
+            record.cells,
+            result.mapping_plan.columns,
+            strict=True,
+        ):
+
+            if (
+                not relationship.is_mapped
+                or cell.is_blank
+            ):
+                continue
+
+            value = cell.value
+
+            if type(value).__name__ not in (
+                "int",
+                "float",
+                "Decimal",
+            ):
+                continue
+
+            numeric_cells += 1
+
+            if numeric_requires_lossless_text(value):
+
+                numeric_as_text += 1
+
+                record_affected = True
+
+                affected_columns.add(
+                    relationship.destination_column.excel_column
+                )
+
+        if record_affected:
+            affected_records += 1
+
+    return {
+        "total_numeric_cells":
+            numeric_cells,
+
+        "ordinary_numeric_cells":
+            numeric_cells - numeric_as_text,
+
+        "numeric_as_text_cells":
+            numeric_as_text,
+
+        "affected_destination_columns":
+            len(affected_columns),
+
+        "affected_records":
+            affected_records,
+    }
+
+
+def build_numeric_representation_table(
+    export_result: GeneralExportResult,
+) -> ReportTable:
+    """
+    Record every mapped numeric value exported as text.
+
+    The actual import workbook is reopened so that
+    report entries describe verified serialized cells,
+    not merely predicted conversions.
+
+    Confidential numeric values are not included.
+    """
+
+    result = export_result.verified_result
+
+    rows = []
+
+    # Resolve precision-sensitive cells using the
+    # same policy used by the working exporter.
+
+    with open_input_workbook(
+        export_result.import_file.content,
+        export_result.import_file.filename,
+    ) as workbook:
+
+        worksheet = workbook[
+            result.template_reference.sheet_name
+        ]
+
+        for record in result.records:
+
+            for cell, relationship in zip(
+                record.cells,
+                result.mapping_plan.columns,
+                strict=True,
+            ):
+
+                if (
+                    not relationship.is_mapped
+                    or cell.is_blank
+                ):
+                    continue
+
+                value = cell.value
+
+                if not numeric_requires_lossless_text(
+                    value
+                ):
+                    continue
+
+                source_column = (
+                    relationship.source_column
+                )
+
+                destination_column = (
+                    relationship.destination_column
+                )
+
+                if source_column is None:
+
+                    raise MigrationReportError(
+                        "Numeric representation source "
+                        "column is unavailable."
+                    )
+
+                output_cell = worksheet.cell(
+                    row=record.destination_excel_row,
+                    column=destination_column.excel_column,
+                )
+
+                expected_text = (
+                    get_lossless_numeric_text(value)
+                )
+
+                # Independently confirm that the
+                # actual serialized Excel cell contains
+                # the complete expected representation.
+
+                if (
+                    type(output_cell.value) is not str
+                    or output_cell.data_type != "s"
+                    or output_cell.number_format != "@"
+                    or output_cell.value != expected_text
+                ):
+
+                    raise MigrationReportError(
+                        "Numeric representation verification "
+                        "failed at destination row "
+                        f"{record.destination_excel_row}, "
+                        "column "
+                        f"{destination_column.excel_column}."
+                    )
+
+                reason = (
+                    get_excel_numeric_precision_warning(
+                        value
+                    )
+                )
+
+                rows.append(
+                    (
+                        record.source_excel_row,
+
+                        source_column.excel_column,
+
+                        source_column.name,
+
+                        record.destination_excel_row,
+
+                        destination_column.excel_column,
+
+                        destination_column.name,
+
+                        get_numeric_type_name(value),
+
+                        "Text",
+
+                        reason or (
+                            "Lossless numeric representation"
+                        ),
+
+                        "Verified",
+                    )
+                )
+
+    return ReportTable(
+        sheet_name=NUMERIC_REPRESENTATION_SHEET,
+
+        headers=(
+            "Source Excel Row",
+            "Source Excel Column",
+            "Source Column Name",
+            "Destination Excel Row",
+            "Destination Excel Column",
+            "ERPNext Column Name",
+            "Original Data Type",
+            "Exported Data Type",
+            "Reason",
+            "Verification Status",
+        ),
+
+        rows=tuple(rows),
+    )
+
+
+def validate_numeric_representation_report(
+    report: GeneralMigrationReport,
+    export_result: GeneralExportResult,
+) -> None:
+    """
+    Verify that all required numeric conversion
+    entries are present and correctly positioned.
+    """
+
+    result = export_result.verified_result
+
+    summary = get_numeric_representation_summary(
+        result
+    )
+
+    expected_count = summary[
+        "numeric_as_text_cells"
+    ]
+
+    has_sheet = (
+        NUMERIC_REPRESENTATION_SHEET
+        in report.sheet_names
+    )
+
+    if expected_count == 0:
+
+        if has_sheet:
+            raise MigrationReportError(
+                "Unexpected numeric representation sheet."
+            )
+
+    else:
+
+        if not has_sheet:
+            raise MigrationReportError(
+                "Numeric representation worksheet missing."
+            )
+
+        table = report.get_table(
+            NUMERIC_REPRESENTATION_SHEET
+        )
+
+        if table.row_count != expected_count:
+            raise MigrationReportError(
+                "Numeric representation count mismatch."
+            )
+
+        # Independently reconstruct all expected
+        # report entries in their original record order.
+
+        expected_rows = []
+
+        for record in result.records:
+
+            for cell, relationship in zip(
+                record.cells,
+                result.mapping_plan.columns,
+                strict=True,
+            ):
+
+                if (
+                    not relationship.is_mapped
+                    or cell.is_blank
+                    or not numeric_requires_lossless_text(
+                        cell.value
+                    )
+                ):
+                    continue
+
+                src = relationship.source_column
+                dst = relationship.destination_column
+
+                expected_rows.append(
+                    (
+                        record.source_excel_row,
+                        src.excel_column,
+                        src.name,
+                        record.destination_excel_row,
+                        dst.excel_column,
+                        dst.name,
+                        get_numeric_type_name(cell.value),
+                        "Text",
+                        (
+                            get_excel_numeric_precision_warning(
+                                cell.value
+                            )
+                            or "Lossless numeric representation"
+                        ),
+                        "Verified",
+                    )
+                )
+
+        if table.rows != tuple(expected_rows):
+
+            raise MigrationReportError(
+                "Numeric representation report entries "
+                "do not match the migrated records."
+            )
+
+    summary_rows = dict(
+        report.get_table("Summary").rows
+    )
+
+    expected_summary = {
+        "Total Numeric Cells":
+            summary["total_numeric_cells"],
+
+        "Ordinary Numeric Cells":
+            summary["ordinary_numeric_cells"],
+
+        "Numeric Cells Exported as Text":
+            summary["numeric_as_text_cells"],
+
+        "Numeric Representation Affected Columns":
+            summary["affected_destination_columns"],
+
+        "Numeric Representation Affected Records":
+            summary["affected_records"],
+    }
+
+    for label, expected in expected_summary.items():
+
+        actual = summary_rows.get(label)
+
+        if (
+            type(actual) is not int
+            or actual != expected
+        ):
+
+            raise MigrationReportError(
+                "Numeric representation summary mismatch."
+            )
+
+
 def generate_general_migration_report(
     export_result: GeneralExportResult,
     mapping: MappingData,
@@ -1041,12 +1452,32 @@ def generate_general_migration_report(
         build_row_alignment_table(result),
     )
 
+    numeric_summary = (
+        get_numeric_representation_summary(result)
+    )
+
+    expected_sheet_order = REPORT_SHEET_ORDER
+
+    if numeric_summary["numeric_as_text_cells"] > 0:
+
+        numeric_table = (
+            build_numeric_representation_table(
+                export_result
+            )
+        )
+
+        tables += (numeric_table,)
+
+        expected_sheet_order += (
+            NUMERIC_REPRESENTATION_SHEET,
+        )
+
     actual_sheet_order = tuple(
         table.sheet_name
         for table in tables
     )
 
-    if actual_sheet_order != REPORT_SHEET_ORDER:
+    if actual_sheet_order != expected_sheet_order:
 
         raise MigrationReportError(
             "Migration report worksheet order is invalid."
@@ -1058,6 +1489,11 @@ def generate_general_migration_report(
     )
 
     validate_report_consistency(
+        report,
+        export_result,
+    )
+
+    validate_numeric_representation_report(
         report,
         export_result,
     )
@@ -1583,6 +2019,9 @@ def format_report_worksheet(
         "Text Chunk",
         "Original Text SHA-256",
         "Mapping Excel Rows",
+        "Reason",
+        "Source Column Name",
+        "ERPNext Column Name",
     }
 
     for index, header in enumerate(

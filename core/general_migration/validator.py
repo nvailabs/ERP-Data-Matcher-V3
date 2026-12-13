@@ -2,25 +2,20 @@
 """
 ERP Data Migration Assistant - General Migration Integrity Validator.
 
-Responsibilities:
-    - Independently verify migrated records.
-    - Reconstruct authorized column relationships.
-    - Verify source and destination row positions.
-    - Compare every mapped cell against its source value.
-    - Preserve blank cells, data types and identifiers.
-    - Detect unauthorized data modifications.
-    - Validate Excel serialization safety.
-    - Prevent export when critical integrity checks fail.
+Version: 1.0.1
 
-This module does not:
-    - Generate Excel workbooks.
-    - Modify original source data.
-    - Correct invalid migration results automatically.
-    - Store migration data permanently.
-    - Modify existing Target Migration components.
+Numeric precision correction:
+    - Preserve all original finite numerical values.
+    - Do not round, truncate or remove numerical data.
+    - Treat Excel precision limitations as warnings.
+    - Identify numbers requiring lossless text representation.
+    - Continue blocking genuine data integrity failures.
+    - Preserve all existing integrity check codes.
 
-Final serialized workbook verification must also be
-performed by the future General Migration exporter.
+Final serialization must be independently verified
+by the General Migration exporter.
+
+No permanent migration data is stored.
 """
 
 from __future__ import annotations
@@ -60,10 +55,9 @@ from core.general_migration.column_mapper import (
 # 1. CONSTANTS
 # ==========================================================
 
-VALIDATOR_VERSION = "1.0.0"
+VALIDATOR_VERSION = "1.0.1"
 
 MAX_MIGRATION_RECORDS = 250_000
-
 MAX_MIGRATION_CELLS = 5_000_000
 
 MAX_EXCEL_SIGNIFICANT_DIGITS = 15
@@ -71,9 +65,11 @@ MAX_EXCEL_SIGNIFICANT_DIGITS = 15
 MAX_DETAILED_FINDINGS_PER_CHECK = 20
 
 MIN_EXCEL_NUMBER = Decimal("2.2251e-308")
-
 MAX_EXCEL_NUMBER = Decimal("1.7976931348623157e308")
 
+NUMERIC_PRECISION_WARNING_CODE = (
+    "EXCEL_NUMERIC_PRECISION_REVIEW"
+)
 
 REQUIRED_INTEGRITY_CHECKS = (
     "WORKBOOK_REFERENCES",
@@ -103,24 +99,14 @@ class MigrationIntegrityError(GeneralMigrationError):
 
 
 # ==========================================================
-# 3. VALIDATION CHECK COLLECTOR
+# 3. VALIDATION COLLECTOR
 # ==========================================================
 
 class ValidationCollector:
-    """
-    Collect integrity results without generating
-    excessively large validation report cells.
-
-    Every failure is counted.
-
-    Detailed findings are limited per check to
-    control memory and report size.
-    """
 
     def __init__(self) -> None:
 
         self.checks = []
-
         self.findings = []
 
     def add_check(
@@ -134,17 +120,13 @@ class ValidationCollector:
         passed = failure_count == 0
 
         if passed:
-
             message = details or "Verification passed."
-
         else:
-
             message = (
                 f"{failure_count} integrity failure(s)."
             )
 
             if details:
-
                 message += f" {details}"
 
         self.checks.append(
@@ -181,20 +163,15 @@ class ValidationCollector:
 
 
 # ==========================================================
-# 4. DETAILED FAILURE TRACKER
+# 4. FAILURE TRACKER
 # ==========================================================
 
 class FailureTracker:
 
-    def __init__(
-        self,
-        code: str,
-    ) -> None:
+    def __init__(self, code: str) -> None:
 
         self.code = code
-
         self.count = 0
-
         self.findings = []
 
     def record(
@@ -208,10 +185,10 @@ class FailureTracker:
 
         self.count += 1
 
-        if len(self.findings) >= (
-            MAX_DETAILED_FINDINGS_PER_CHECK
+        if (
+            len(self.findings)
+            >= MAX_DETAILED_FINDINGS_PER_CHECK
         ):
-
             return
 
         self.findings.append(
@@ -237,7 +214,6 @@ class FailureTracker:
         details = ""
 
         if omitted > 0:
-
             details = (
                 f"{omitted} additional failure(s) counted "
                 "but not individually displayed."
@@ -250,13 +226,11 @@ class FailureTracker:
             details=details,
         )
 
-        collector.findings.extend(
-            self.findings
-        )
+        collector.findings.extend(self.findings)
 
 
 # ==========================================================
-# 5. INPUT MODEL VALIDATION
+# 5. INPUT VALIDATION
 # ==========================================================
 
 def validate_integrity_inputs(
@@ -288,24 +262,9 @@ def validate_integrity_inputs(
 # 6. STRICT VALUE COMPARISON
 # ==========================================================
 
-def strict_values_equal(
-    expected,
-    actual,
-) -> bool:
-    """
-    Compare values without implicit type conversion.
-
-    Examples:
-        "001001" != 1001
-        "100" != 100
-        False != 0
-        True != 1
-        None != ""
-        100 != 100.0
-    """
+def strict_values_equal(expected, actual) -> bool:
 
     if type(expected) is not type(actual):
-
         return False
 
     if isinstance(expected, float):
@@ -314,7 +273,6 @@ def strict_values_equal(
             math.isfinite(expected)
             and math.isfinite(actual)
         ):
-
             return False
 
         if expected == 0 and actual == 0:
@@ -330,7 +288,6 @@ def strict_values_equal(
             expected.is_finite()
             and actual.is_finite()
         ):
-
             return False
 
         return (
@@ -338,15 +295,7 @@ def strict_values_equal(
             == actual.as_tuple()
         )
 
-    if isinstance(expected, datetime):
-
-        return (
-            expected == actual
-            and expected.tzinfo == actual.tzinfo
-            and expected.fold == actual.fold
-        )
-
-    if isinstance(expected, time):
+    if isinstance(expected, (datetime, time)):
 
         return (
             expected == actual
@@ -356,10 +305,6 @@ def strict_values_equal(
 
     return expected == actual
 
-
-# ==========================================================
-# 7. STRICT CELL COMPARISON
-# ==========================================================
 
 def strict_cells_equal(
     expected: CellData,
@@ -377,15 +322,12 @@ def strict_cells_equal(
 
 
 # ==========================================================
-# 8. EXCEL TEXT VALIDATION
+# 7. EXCEL TEXT SAFETY
 # ==========================================================
 
 def get_excel_text_error(
     value: str,
 ) -> str | None:
-    """
-    Return a safety issue without exposing the value.
-    """
 
     if value == "":
 
@@ -424,28 +366,64 @@ def get_excel_text_error(
 
 
 # ==========================================================
-# 9. EXCEL NUMBER VALIDATION
+# 8. NUMERIC VALUE VALIDATION
 # ==========================================================
 
-def get_excel_number_error(
+def get_decimal_representation(
     value: int | float | Decimal,
-) -> str | None:
-    """
-    Apply a conservative Excel numeric safety policy.
+) -> Decimal:
 
-    Identifiers exceeding Excel's numeric precision
-    should be supplied as text in the original workbook.
-    """
+    if isinstance(value, bool):
+
+        raise MigrationIntegrityError(
+            "Boolean is not an ordinary numeric value."
+        )
+
+    if not isinstance(value, (int, float, Decimal)):
+
+        raise MigrationIntegrityError(
+            "Unsupported numeric value type."
+        )
 
     try:
 
-        decimal_value = Decimal(str(value))
+        if isinstance(value, Decimal):
+            return value
+
+        if isinstance(value, int):
+            return Decimal(value)
+
+        return Decimal(str(value))
 
     except (
         InvalidOperation,
         ValueError,
         OverflowError,
-    ):
+    ) as exc:
+
+        raise MigrationIntegrityError(
+            "Invalid numeric representation."
+        ) from exc
+
+
+def get_excel_number_error(
+    value: int | float | Decimal,
+) -> str | None:
+    """
+    Critical numeric validation.
+
+    Finite values are accepted even when they exceed
+    ordinary Excel numerical precision.
+
+    Actual serialization limitations are handled
+    separately by get_excel_numeric_precision_warning.
+    """
+
+    try:
+
+        decimal_value = get_decimal_representation(value)
+
+    except GeneralMigrationError:
 
         return "Invalid numeric value."
 
@@ -453,74 +431,208 @@ def get_excel_number_error(
 
         return "Numeric value is not finite."
 
+    return None
+
+
+# ==========================================================
+# 9. LOSSLESS NUMERIC TEXT REPRESENTATION
+# ==========================================================
+
+def get_lossless_numeric_text(
+    value: int | float | Decimal,
+) -> str:
+    """
+    Preserve the numeric representation without rounding.
+
+    For floats, repr preserves a round-trip representation
+    of the Python value.
+
+    For Decimal values, str preserves the Decimal
+    representation, including significant trailing zeros.
+
+    Scientific notation may be retained where necessary.
+    """
+
+    error = get_excel_number_error(value)
+
+    if error is not None:
+
+        raise MigrationIntegrityError(error)
+
+    if isinstance(value, float):
+
+        text = repr(value)
+
+    else:
+
+        try:
+            text = str(value)
+        except (ValueError, OverflowError) as exc:
+            raise MigrationIntegrityError(
+                "Numeric text representation is unavailable."
+            ) from exc
+
+    text_error = get_excel_text_error(text)
+
+    if text_error is not None:
+
+        raise MigrationIntegrityError(
+            "Numeric value cannot fit into a single "
+            "Excel text cell without data loss."
+        )
+
+    return text
+
+
+# ==========================================================
+# 10. NUMERIC PRECISION WARNINGS
+# ==========================================================
+
+def get_excel_numeric_precision_warning(
+    value: int | float | Decimal,
+) -> str | None:
+    """
+    Identify numeric values that may not be safely
+    represented as ordinary Excel numeric cells.
+
+    A warning does not change the original source value.
+
+    The exporter must use a lossless representation
+    or independently verify an exact numeric round trip.
+    """
+
+    if get_excel_number_error(value) is not None:
+
+        return None
+
+    decimal_value = get_decimal_representation(value)
+
     if decimal_value == 0:
 
         if decimal_value.is_signed():
 
             return (
-                "Negative zero cannot be reliably "
-                "preserved in Excel."
+                "Negative zero requires lossless "
+                "representation review."
             )
 
         return None
 
-    if abs(decimal_value) > MAX_EXCEL_NUMBER:
+    absolute_value = decimal_value.copy_abs()
 
-        return "Numeric value exceeds the Excel range."
-
-    if abs(decimal_value) < MIN_EXCEL_NUMBER:
-
-        return "Numeric value is below the safe Excel range."
-
-    # Count significant digits without rounding through
-    # Decimal's active arithmetic context.
-
-    digits = list(
-        decimal_value.as_tuple().digits
-    )
-
-    while digits and digits[-1] == 0:
-
-        digits.pop()
-
-    if len(digits) > MAX_EXCEL_SIGNIFICANT_DIGITS:
+    if absolute_value > MAX_EXCEL_NUMBER:
 
         return (
-            "Numeric value exceeds the conservative "
-            "15-digit Excel precision policy."
+            "Numeric value exceeds the ordinary "
+            "Excel numeric range."
+        )
+
+    if absolute_value < MIN_EXCEL_NUMBER:
+
+        return (
+            "Numeric value is below the conservative "
+            "Excel numeric range."
+        )
+
+    digits = decimal_value.as_tuple().digits
+
+    significant_count = len(digits)
+
+    while (
+        significant_count > 0
+        and digits[significant_count - 1] == 0
+    ):
+
+        significant_count -= 1
+
+    if (
+        significant_count
+        > MAX_EXCEL_SIGNIFICANT_DIGITS
+    ):
+
+        return (
+            "Numeric value exceeds 15 significant "
+            "digits and requires lossless "
+            "representation review."
         )
 
     try:
 
         numeric_value = float(decimal_value)
 
-    except (
-        OverflowError,
-        ValueError,
-    ):
+    except (OverflowError, ValueError):
 
-        return "Numeric conversion would overflow."
+        return (
+            "Numeric conversion may overflow."
+        )
 
     if not math.isfinite(numeric_value):
 
-        return "Numeric conversion is not finite."
+        return (
+            "Numeric conversion would not be finite."
+        )
+
+    if numeric_value == 0 and decimal_value != 0:
+
+        return (
+            "Numeric conversion may underflow."
+        )
 
     if (
-        numeric_value == 0
-        and decimal_value != 0
+        Decimal(str(numeric_value))
+        != decimal_value
     ):
 
-        return "Numeric conversion would underflow."
+        return (
+            "Ordinary numeric conversion could "
+            "change the original value."
+        )
 
-    if Decimal(str(numeric_value)) != decimal_value:
+    # Decimal scale is not guaranteed to survive
+    # ordinary Excel numeric serialization.
 
-        return "Numeric conversion could change the value."
+    if isinstance(value, Decimal):
+
+        round_trip = Decimal(str(numeric_value))
+
+        if value.as_tuple() != round_trip.as_tuple():
+
+            return (
+                "Decimal representation requires "
+                "lossless text review."
+            )
 
     return None
 
 
+def numeric_requires_lossless_text(
+    value,
+) -> bool:
+    """
+    Shared precision decision for the future exporter.
+
+    Boolean values are excluded from numeric fallback.
+    """
+
+    if isinstance(value, bool):
+
+        return False
+
+    if not isinstance(
+        value,
+        (int, float, Decimal),
+    ):
+
+        return False
+
+    return (
+        get_excel_numeric_precision_warning(value)
+        is not None
+    )
+
+
 # ==========================================================
-# 10. EXCEL DATE AND TIME VALIDATION
+# 11. DATE AND TIME VALIDATION
 # ==========================================================
 
 def get_excel_datetime_error(
@@ -578,7 +690,7 @@ def get_excel_datetime_error(
 
 
 # ==========================================================
-# 11. COMPLETE EXCEL CELL SAFETY CHECK
+# 12. COMPLETE CELL SAFETY
 # ==========================================================
 
 def get_excel_cell_error(
@@ -611,12 +723,28 @@ def get_excel_cell_error(
 
         return None
 
-    if isinstance(
-        value,
-        (int, float, Decimal),
-    ):
+    if isinstance(value, (int, float, Decimal)):
 
-        return get_excel_number_error(value)
+        numeric_error = get_excel_number_error(value)
+
+        if numeric_error is not None:
+
+            return numeric_error
+
+        if numeric_requires_lossless_text(value):
+
+            try:
+
+                get_lossless_numeric_text(value)
+
+            except GeneralMigrationError:
+
+                return (
+                    "Numeric value cannot be represented "
+                    "losslessly within the Excel cell limit."
+                )
+
+        return None
 
     if isinstance(
         value,
@@ -629,7 +757,7 @@ def get_excel_cell_error(
 
 
 # ==========================================================
-# 12. WORKBOOK REFERENCE VERIFICATION
+# 13. WORKBOOK REFERENCE VERIFICATION
 # ==========================================================
 
 def verify_workbook_references(
@@ -641,23 +769,9 @@ def verify_workbook_references(
 ) -> None:
 
     comparisons = (
-        (
-            source.reference,
-            result.source_reference,
-        ),
-        (
-            template.reference,
-            result.template_reference,
-        ),
-        (
-            mapping.reference,
-            result.mapping_reference,
-        ),
-    )
-
-    failure_count = sum(
-        expected != actual
-        for expected, actual in comparisons
+        (source.reference, result.source_reference),
+        (template.reference, result.template_reference),
+        (mapping.reference, result.mapping_reference),
     )
 
     collector.add_check(
@@ -665,12 +779,15 @@ def verify_workbook_references(
         description=(
             "Result references the supplied input models."
         ),
-        failure_count=failure_count,
+        failure_count=sum(
+            expected != actual
+            for expected, actual in comparisons
+        ),
     )
 
 
 # ==========================================================
-# 13. FRESH MAPPING PLAN VERIFICATION
+# 14. MAPPING AUTHORIZATION
 # ==========================================================
 
 def verify_mapping_authorization(
@@ -682,9 +799,6 @@ def verify_mapping_authorization(
     collector: ValidationCollector,
 ):
 
-    # Reconstruct mapping relationships from the
-    # original input models.
-
     fresh_plan = build_column_mapping_plan(
         source,
         template,
@@ -692,15 +806,10 @@ def verify_mapping_authorization(
         config,
     )
 
-    failures = 0
-
-    if not fresh_plan.can_process:
-
-        failures += 1
-
-    if result.mapping_plan != fresh_plan:
-
-        failures += 1
+    failures = (
+        int(not fresh_plan.can_process)
+        + int(result.mapping_plan != fresh_plan)
+    )
 
     collector.add_check(
         code="MAPPING_AUTHORIZATION",
@@ -715,7 +824,7 @@ def verify_mapping_authorization(
 
 
 # ==========================================================
-# 14. TEMPLATE STRUCTURE VERIFICATION
+# 15. TEMPLATE STRUCTURE
 # ==========================================================
 
 def verify_template_structure(
@@ -729,15 +838,13 @@ def verify_template_structure(
         for relationship in result.mapping_plan.columns
     )
 
-    failures = 0
-
-    if actual_columns != template.columns:
-
-        failures += 1
-
-    if result.total_columns != template.column_count:
-
-        failures += 1
+    failures = (
+        int(actual_columns != template.columns)
+        + int(
+            result.total_columns
+            != template.column_count
+        )
+    )
 
     collector.add_check(
         code="TEMPLATE_STRUCTURE",
@@ -750,7 +857,7 @@ def verify_template_structure(
 
 
 # ==========================================================
-# 15. TEMPLATE DATA PROTECTION
+# 16. TEMPLATE DATA PROTECTION
 # ==========================================================
 
 def verify_template_data_protection(
@@ -759,12 +866,9 @@ def verify_template_data_protection(
     collector: ValidationCollector,
 ) -> None:
 
-    failures = int(
-        template.has_existing_data
-    )
-
-    failures += int(
-        config.overwrite_existing_template_data
+    failures = (
+        int(template.has_existing_data)
+        + int(config.overwrite_existing_template_data)
     )
 
     collector.add_check(
@@ -778,7 +882,7 @@ def verify_template_data_protection(
 
 
 # ==========================================================
-# 16. OUTPUT SIZE VERIFICATION
+# 17. OUTPUT SIZE VERIFICATION
 # ==========================================================
 
 def verify_output_size(
@@ -825,7 +929,7 @@ def verify_output_size(
 
 
 # ==========================================================
-# 17. RECORD ARRANGEMENT VERIFICATION
+# 18. RECORD ARRANGEMENT
 # ==========================================================
 
 def verify_record_arrangement(
@@ -841,8 +945,7 @@ def verify_record_arrangement(
             "All original source records are retained."
         ),
         failure_count=abs(
-            source.row_count
-            - result.total_records
+            source.row_count - result.total_records
         ),
     )
 
@@ -871,12 +974,8 @@ def verify_record_arrangement(
 
             sequence_tracker.record(
                 "Unexpected additional migrated record.",
-                source_excel_row=(
-                    actual_record.source_excel_row
-                ),
-                destination_excel_row=(
-                    actual_record.destination_excel_row
-                ),
+                source_excel_row=actual_record.source_excel_row,
+                destination_excel_row=actual_record.destination_excel_row,
             )
 
         else:
@@ -890,12 +989,8 @@ def verify_record_arrangement(
 
                 sequence_tracker.record(
                     "Source record sequence changed.",
-                    source_excel_row=(
-                        original_record.excel_row
-                    ),
-                    destination_excel_row=(
-                        actual_record.destination_excel_row
-                    ),
+                    source_excel_row=original_record.excel_row,
+                    destination_excel_row=actual_record.destination_excel_row,
                 )
 
         if (
@@ -905,12 +1000,8 @@ def verify_record_arrangement(
 
             destination_tracker.record(
                 "Incorrect destination row position.",
-                source_excel_row=(
-                    actual_record.source_excel_row
-                ),
-                destination_excel_row=(
-                    actual_record.destination_excel_row
-                ),
+                source_excel_row=actual_record.source_excel_row,
+                destination_excel_row=actual_record.destination_excel_row,
             )
 
         if (
@@ -920,12 +1011,8 @@ def verify_record_arrangement(
 
             width_tracker.record(
                 "Incorrect migrated record width.",
-                source_excel_row=(
-                    actual_record.source_excel_row
-                ),
-                destination_excel_row=(
-                    actual_record.destination_excel_row
-                ),
+                source_excel_row=actual_record.source_excel_row,
+                destination_excel_row=actual_record.destination_excel_row,
             )
 
     sequence_tracker.publish(
@@ -945,7 +1032,92 @@ def verify_record_arrangement(
 
 
 # ==========================================================
-# 18. INDEPENDENT CELL-BY-CELL VERIFICATION
+# 19. NUMERIC PRECISION WARNING COLLECTION
+# ==========================================================
+
+class NumericPrecisionTracker:
+    """
+    Count all precision-sensitive values.
+
+    Aggregate them into a single warning instead of
+    generating hundreds of blocking error findings.
+
+    No confidential numeric values are displayed.
+    """
+
+    def __init__(self) -> None:
+
+        self.count = 0
+        self.affected_columns = {}
+
+    def record(
+        self,
+        destination_excel_column: int,
+    ) -> None:
+
+        self.count += 1
+
+        self.affected_columns[
+            destination_excel_column
+        ] = (
+            self.affected_columns.get(
+                destination_excel_column,
+                0,
+            ) + 1
+        )
+
+    def publish(
+        self,
+        collector: ValidationCollector,
+    ) -> None:
+
+        if self.count == 0:
+            return
+
+        displayed_columns = sorted(
+            self.affected_columns.items()
+        )[:10]
+
+        details = "; ".join(
+            f"Column {column}: {count:,} cell(s)"
+            for column, count in displayed_columns
+        )
+
+        omitted_columns = (
+            len(self.affected_columns)
+            - len(displayed_columns)
+        )
+
+        if omitted_columns > 0:
+
+            details += (
+                f"; {omitted_columns:,} additional column(s)"
+            )
+
+        collector.findings.append(
+            ValidationFinding(
+                severity=ValidationSeverity.WARNING,
+                code=NUMERIC_PRECISION_WARNING_CODE,
+                message=(
+                    f"{self.count:,} numeric cell(s) require "
+                    "lossless Excel representation review. "
+                    "All original values are retained "
+                    "unchanged in memory. "
+                    f"Affected destination columns: {details}."
+                ),
+                recommendation=(
+                    "Preserve every digit during export. "
+                    "Where ordinary Excel numbers cannot "
+                    "retain the value, use verified text "
+                    "representation and report the conversion. "
+                    "Confirm ERPNext field compatibility."
+                ),
+            )
+        )
+
+
+# ==========================================================
+# 20. INDEPENDENT CELL-BY-CELL VERIFICATION
 # ==========================================================
 
 def verify_migrated_cells(
@@ -955,24 +1127,19 @@ def verify_migrated_cells(
     result: GeneralMigrationResult,
     collector: ValidationCollector,
 ) -> None:
-    """
-    Calculate expected values directly from the
-    original source records and fresh mapping plan.
 
-    The migration engine's transfer functions
-    are deliberately not called here.
-    """
+    codes = (
+        "MAPPED_CELL_VALUES",
+        "UNMAPPED_CELL_VALUES",
+        "BLANK_CELL_POSITIONS",
+        "CELL_DATA_TYPES",
+        "CELL_NUMBER_FORMATS",
+        "EXCEL_VALUE_SAFETY",
+    )
 
     trackers = {
         code: FailureTracker(code)
-        for code in (
-            "MAPPED_CELL_VALUES",
-            "UNMAPPED_CELL_VALUES",
-            "BLANK_CELL_POSITIONS",
-            "CELL_DATA_TYPES",
-            "CELL_NUMBER_FORMATS",
-            "EXCEL_VALUE_SAFETY",
-        )
+        for code in codes
     }
 
     descriptions = {
@@ -986,46 +1153,47 @@ def verify_migrated_cells(
             "Original blank cell positions are preserved.",
 
         "CELL_DATA_TYPES":
-            "Original cell data types are preserved.",
+            "Original in-memory cell data types are preserved.",
 
         "CELL_NUMBER_FORMATS":
             "Mapped source number-format metadata is retained.",
 
         "EXCEL_VALUE_SAFETY":
-            "Output values satisfy Excel safety requirements.",
+            "Values satisfy critical Excel safety requirements.",
     }
+
+    numeric_tracker = NumericPrecisionTracker()
 
     source_positions = {
         column.excel_column: index
         for index, column in enumerate(source.columns)
     }
 
-    actual_destination_positions = {
+    destination_positions = {
         relationship.destination_column.excel_column: index
+
         for index, relationship in enumerate(
             result.mapping_plan.columns
         )
     }
 
-    # Build expected source positions independently.
-
     expected_positions = []
 
     for relationship in fresh_plan.columns:
 
-        if relationship.is_mapped:
+        source_column = (
+            relationship.source_column
+            if relationship.is_mapped
+            else None
+        )
 
-            source_column = relationship.source_column
-
-            source_position = source_positions.get(
+        source_position = (
+            source_positions.get(
                 source_column.excel_column
             )
-
-        else:
-
-            source_column = None
-
-            source_position = None
+            if source_column is not None
+            else None
+        )
 
         expected_positions.append(
             (
@@ -1034,9 +1202,6 @@ def verify_migrated_cells(
                 source_position,
             )
         )
-
-    # Every expected cell is verified, including
-    # unmapped columns and entirely blank rows.
 
     for index, original_record in enumerate(
         source.records
@@ -1048,9 +1213,6 @@ def verify_migrated_cells(
         )
 
         if index >= result.total_records:
-
-            # Record-count verification also detects this.
-            # Do not silently skip missing output cells.
 
             for tracker in trackers.values():
 
@@ -1075,7 +1237,7 @@ def verify_migrated_cells(
         ) in expected_positions:
 
             destination_position = (
-                actual_destination_positions.get(
+                destination_positions.get(
                     destination_column.excel_column
                 )
             )
@@ -1115,8 +1277,6 @@ def verify_migrated_cells(
             actual_cell = actual_record.cells[
                 destination_position
             ]
-
-            # Unmapped columns must contain no data.
 
             if source_position is None:
 
@@ -1172,8 +1332,7 @@ def verify_migrated_cells(
                 if (
                     type(expected_cell.value)
                     is not type(actual_cell.value)
-                    or expected_cell.kind
-                    != actual_cell.kind
+                    or expected_cell.kind != actual_cell.kind
                 ):
 
                     trackers[
@@ -1208,8 +1367,13 @@ def verify_migrated_cells(
                     **coordinates,
                 )
 
-    # Extra rows or columns are independently blocked
-    # by record-count and template-structure checks.
+            elif numeric_requires_lossless_text(
+                actual_cell.value
+            ):
+
+                numeric_tracker.record(
+                    destination_column.excel_column
+                )
 
     for code, tracker in trackers.items():
 
@@ -1218,19 +1382,17 @@ def verify_migrated_cells(
             descriptions[code],
         )
 
+    numeric_tracker.publish(collector)
+
 
 # ==========================================================
-# 19. REBUILD PROCESSING FINDINGS
+# 21. PROCESSING FINDINGS
 # ==========================================================
 
 def rebuild_processing_findings(
     source: SourceData,
     result: GeneralMigrationResult,
 ) -> tuple[ValidationFinding, ...]:
-    """
-    Reconstruct processing warnings instead of
-    trusting potentially stale result findings.
-    """
 
     findings = []
 
@@ -1249,7 +1411,7 @@ def rebuild_processing_findings(
                 severity=ValidationSeverity.WARNING,
                 code="BLANK_SOURCE_ROWS_RETAINED",
                 message=(
-                    f"{blank_source_rows} completely "
+                    f"{blank_source_rows:,} completely "
                     "blank source row(s) were retained."
                 ),
                 recommendation=(
@@ -1270,6 +1432,7 @@ def rebuild_processing_findings(
                 for cell in migrated.cells
             )
         )
+
         for original, migrated in zip(
             source.records,
             result.records,
@@ -1283,7 +1446,7 @@ def rebuild_processing_findings(
                 severity=ValidationSeverity.WARNING,
                 code="EMPTY_MIGRATED_RECORDS",
                 message=(
-                    f"{empty_migrated_records} nonblank "
+                    f"{empty_migrated_records:,} nonblank "
                     "source record(s) produced completely "
                     "blank output rows."
                 ),
@@ -1297,7 +1460,7 @@ def rebuild_processing_findings(
 
 
 # ==========================================================
-# 20. MAIN INDEPENDENT VALIDATION FUNCTION
+# 22. MAIN INTEGRITY VALIDATION
 # ==========================================================
 
 def validate_general_migration(
@@ -1307,12 +1470,6 @@ def validate_general_migration(
     config: GeneralMigrationConfig,
     result: GeneralMigrationResult,
 ) -> IntegrityReport:
-    """
-    Independently verify the migrated result.
-
-    Existing integrity approvals are ignored.
-    A fresh report is generated every time.
-    """
 
     validate_integrity_inputs(
         source,
@@ -1325,54 +1482,31 @@ def validate_general_migration(
     collector = ValidationCollector()
 
     verify_workbook_references(
-        source,
-        template,
-        mapping,
-        result,
-        collector,
+        source, template, mapping, result, collector
     )
 
     fresh_plan = verify_mapping_authorization(
-        source,
-        template,
-        mapping,
-        config,
-        result,
-        collector,
+        source, template, mapping, config, result, collector
     )
 
     verify_template_structure(
-        template,
-        result,
-        collector,
+        template, result, collector
     )
 
     verify_template_data_protection(
-        template,
-        config,
-        collector,
+        template, config, collector
     )
 
     verify_output_size(
-        source,
-        template,
-        result,
-        collector,
+        source, template, result, collector
     )
 
     verify_record_arrangement(
-        source,
-        template,
-        result,
-        collector,
+        source, template, result, collector
     )
 
     verify_migrated_cells(
-        source,
-        template,
-        fresh_plan,
-        result,
-        collector,
+        source, template, fresh_plan, result, collector
     )
 
     collector.findings.extend(
@@ -1399,7 +1533,7 @@ def validate_general_migration(
 
 
 # ==========================================================
-# 21. ATTACH FRESH INTEGRITY REPORT
+# 23. ATTACH FRESH INTEGRITY REPORT
 # ==========================================================
 
 def verify_general_migration_result(
@@ -1409,12 +1543,6 @@ def verify_general_migration_result(
     config: GeneralMigrationConfig,
     result: GeneralMigrationResult,
 ) -> GeneralMigrationResult:
-    """
-    Return a new immutable result with a fresh
-    integrity report.
-
-    Never modify the original migration result.
-    """
 
     report = validate_general_migration(
         source,
@@ -1424,34 +1552,31 @@ def verify_general_migration_result(
         result,
     )
 
-    # Preserve original non-reconstructed findings,
-    # including any unexpected blocking findings.
-
     reconstructed_codes = {
         "BLANK_SOURCE_ROWS_RETAINED",
         "EMPTY_MIGRATED_RECORDS",
+        NUMERIC_PRECISION_WARNING_CODE,
     }
 
     retained_findings = tuple(
         finding
         for finding in result.findings
+
         if (
             finding.code not in reconstructed_codes
             or finding.severity == ValidationSeverity.ERROR
         )
     )
 
-    verified_result = replace(
+    return replace(
         result,
         integrity_report=report,
         findings=retained_findings,
     )
 
-    return verified_result
-
 
 # ==========================================================
-# 22. EXPORT AUTHORIZATION
+# 24. EXPORT AUTHORIZATION
 # ==========================================================
 
 def authorize_general_migration_export(
@@ -1462,15 +1587,6 @@ def authorize_general_migration_export(
     result: GeneralMigrationResult,
     warnings_acknowledged: bool = False,
 ) -> GeneralMigrationResult:
-    """
-    Revalidate immediately before export.
-
-    Never authorize export using only a previously
-    attached integrity report.
-
-    The future exporter must also reread the original
-    workbook bytes and verify the serialized output.
-    """
 
     if type(warnings_acknowledged) is not bool:
 
@@ -1507,7 +1623,7 @@ def authorize_general_migration_export(
 
 
 # ==========================================================
-# 23. INTEGRITY SUMMARY
+# 25. INTEGRITY SUMMARY
 # ==========================================================
 
 def get_integrity_summary(
@@ -1565,7 +1681,7 @@ def get_integrity_summary(
 
 
 # ==========================================================
-# 24. INTEGRITY CHECK PREVIEW
+# 26. INTEGRITY CHECK PREVIEW
 # ==========================================================
 
 def get_integrity_check_preview(
@@ -1582,20 +1698,23 @@ def get_integrity_check_preview(
         {
             "Check Code": check.code,
             "Description": check.description,
+
             "Status": (
                 "Passed"
                 if check.passed
                 else "Failed"
             ),
+
             "Critical": check.critical,
             "Details": check.details,
         }
+
         for check in report.checks
     )
 
 
 # ==========================================================
-# 25. INTEGRITY FINDINGS PREVIEW
+# 27. INTEGRITY FINDINGS PREVIEW
 # ==========================================================
 
 def get_integrity_findings_preview(
@@ -1629,5 +1748,6 @@ def get_integrity_findings_preview(
             "Recommendation":
                 finding.recommendation,
         }
+
         for finding in report.findings
     )
