@@ -3,7 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 title ERP Data Matcher V3 - Update
 cd /d "%~dp0" || goto failed
 set "EXPECTED_REMOTE=https://github.com/nvailabs/ERP-Data-Matcher-V3.git"
-set "EXPECTED_BRANCH=feature/data-comparison"
+set "EXPECTED_BRANCH=main"
 echo ==========================================
 echo       ERP DATA MATCHER V3 - UPDATE
 echo ==========================================
