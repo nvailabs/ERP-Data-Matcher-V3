@@ -77,7 +77,7 @@ from core.general_migration.validator import (
 # 1. CONSTANTS
 # ==========================================================
 
-EXPORTER_VERSION = "1.0.3"
+EXPORTER_VERSION = "1.0.4"
 
 EXCEL_MIME_TYPE = (
     "application/vnd.openxmlformats-officedocument."
@@ -2043,31 +2043,81 @@ def preserve_original_workbook_xml(
             get_workbook_relationships(generated)
         )
 
-        for identifier in referenced_ids:
+        # Match referenced relationships by semantic identity, not by
+        # serialization-specific IDs. Preserve workbook.xml verbatim.
+        relationship_path = "xl/_rels/workbook.xml.rels"
+        relationship_root = ElementTree.fromstring(
+            generated.read(relationship_path)
+        )
+        generated_members = set(generated.namelist())
+        original_to_generated = {}
+        used_generated_ids = set()
 
-            expected = original_relationships.get(
-                identifier
-            )
-
-            actual = generated_relationships.get(
-                identifier
-            )
-
-            if expected is None or expected != actual:
+        for identifier in sorted(referenced_ids):
+            expected = original_relationships.get(identifier)
+            if expected is None or expected[2] != "Internal":
                 raise GeneralMigrationExportError(
                     "Workbook relationships changed. "
-                    "Original workbook metadata cannot "
-                    "be restored safely."
+                    "Original workbook metadata cannot be restored safely."
                 )
 
-            if (
-                actual[2] != "External"
-                and actual[1] not in generated.namelist()
-            ):
+            matches = [
+                candidate_id
+                for candidate_id, relationship in generated_relationships.items()
+                if relationship == expected
+            ]
+            if len(matches) != 1 or matches[0] in used_generated_ids:
                 raise GeneralMigrationExportError(
-                    "Required workbook relationship "
-                    "target is missing."
+                    "Workbook relationships changed. "
+                    "Original workbook metadata cannot be restored safely."
                 )
+            if expected[1] not in generated_members:
+                raise GeneralMigrationExportError(
+                    "Required workbook relationship target is missing."
+                )
+            original_to_generated[identifier] = matches[0]
+            used_generated_ids.add(matches[0])
+
+        # Check all generated relationships, including unreferenced styles
+        # and themes, before changing any IDs.
+        for relationship in generated_relationships.values():
+            if relationship[2] != "Internal":
+                raise GeneralMigrationExportError(
+                    "External workbook relationships are unsupported."
+                )
+            if relationship[1] not in generated_members:
+                raise GeneralMigrationExportError(
+                    "Required workbook relationship target is missing."
+                )
+
+        # IDs referenced by original workbook.xml take precedence. Assign
+        # fresh IDs to other generated relationships only if they collide.
+        desired_ids = {
+            generated_id: original_id
+            for original_id, generated_id in original_to_generated.items()
+        }
+        reserved_ids = set(referenced_ids) | set(generated_relationships)
+        next_id = 1
+        for generated_id in generated_relationships:
+            if generated_id in desired_ids:
+                continue
+            if generated_id not in referenced_ids:
+                desired_ids[generated_id] = generated_id
+                continue
+            while f"rId{next_id}" in reserved_ids:
+                next_id += 1
+            fresh_id = f"rId{next_id}"
+            reserved_ids.add(fresh_id)
+            desired_ids[generated_id] = fresh_id
+
+        if any(old != new for old, new in desired_ids.items()):
+            for element in relationship_root:
+                element.set("Id", desired_ids[element.attrib["Id"]])
+            relationship_content = ElementTree.tostring(
+                relationship_root, encoding="utf-8", xml_declaration=True
+            )
+        else:
+            relationship_content = generated.read(relationship_path)
 
         with BytesIO() as stream:
 
@@ -2078,6 +2128,8 @@ def preserve_original_workbook_xml(
                     content = (
                         original_xml
                         if member.filename == xml_path
+                        else relationship_content
+                        if member.filename == relationship_path
                         else generated.read(member.filename)
                     )
 
@@ -2098,6 +2150,21 @@ def preserve_original_workbook_xml(
             raise GeneralMigrationExportError(
                 "Original workbook XML preservation failed."
             )
+
+        verified_relationships = get_workbook_relationships(verified)
+        expected_relationships = {
+            desired_ids[identifier]: relationship
+            for identifier, relationship in generated_relationships.items()
+        }
+        if verified_relationships != expected_relationships:
+            raise GeneralMigrationExportError(
+                "Generated workbook relationship preservation failed."
+            )
+        for identifier in referenced_ids:
+            if verified_relationships.get(identifier) != original_relationships[identifier]:
+                raise GeneralMigrationExportError(
+                    "Original workbook relationship preservation failed."
+                )
 
     return result
 
