@@ -75,6 +75,14 @@ from pages.excel_matching import (
 )
 
 from pages import general_migration as general_ui
+from pages.data_comparison import (
+    render_data_comparison,
+    STATE_KEY as COMPARISON_STATE_KEY,
+    RESET_GENERATION_KEY as COMPARISON_RESET_GENERATION_KEY,
+    PREFIX as COMPARISON_WIDGET_PREFIX,
+    create_initial_state as create_comparison_state,
+    initialize_session_state as initialize_comparison_state,
+)
 from core.general_migration.excel_reader import (
     MAX_SCANNED_CELLS as GENERAL_MAX_SCANNED_CELLS,
     MAX_EXPANDED_BYTES as GENERAL_MAX_EXPANDED_BYTES,
@@ -113,6 +121,7 @@ NAVIGATION_ITEMS = (
     "Dashboard",
     "VLOOKUP Migration",
     "General Migration",
+    "Data Comparison",
     "Data Validation",
     "Session History",
     "Settings",
@@ -157,6 +166,10 @@ NAVIGATION_DESCRIPTIONS = {
 
     "General Migration": (
         "Transfer complete source datasets into empty ERPNext templates."
+    ),
+
+    "Data Comparison": (
+        "Compare Old and New ERP records using mapped columns and highlight differences."
     ),
 
     "Data Validation": (
@@ -240,6 +253,7 @@ def initialize_session_state() -> None:
         )
 
     general_ui.initialize_session_state()
+    initialize_comparison_state()
 
     existing_stats = st.session_state.get(
         "migration_stats"
@@ -345,7 +359,9 @@ def clear_all_session_data() -> None:
     general_generation = (general_state.get("generation", 0)
                           if isinstance(general_state, dict) else 0)
     general_reset_generation = st.session_state.get(general_ui.RESET_GENERATION_KEY, 0)
+    comparison_generation = st.session_state.get(COMPARISON_RESET_GENERATION_KEY, 0)
     next_generation = max(
+        comparison_generation if type(comparison_generation) is int else 0,
         previous_generation, previous_upload_generation,
         general_generation if type(general_generation) is int else 0,
         general_reset_generation if type(general_reset_generation) is int else 0,
@@ -373,6 +389,9 @@ def clear_all_session_data() -> None:
 
     st.session_state[general_ui.RESET_GENERATION_KEY] = next_generation
     st.session_state[general_ui.STATE_KEY] = general_ui.create_initial_state(next_generation)
+
+    st.session_state[COMPARISON_RESET_GENERATION_KEY] = next_generation
+    st.session_state[COMPARISON_STATE_KEY] = create_comparison_state()
 
     # Restore only the minimum application state.
 
@@ -592,7 +611,12 @@ def get_session_data_status() -> dict[str, Any]:
     uploaded_workbooks += general["uploaded_workbooks"]
     loaded_worksheets += general["loaded_worksheets"]
     upload_bytes += general["uploaded_workbook_bytes"]
+    comparison = get_comparison_session_status()
+    uploaded_workbooks += comparison["uploaded_workbooks"]
+    loaded_worksheets += comparison["loaded_worksheets"]
+    upload_bytes += comparison["uploaded_workbook_bytes"]
     has_working_data = any((
+        comparison["working_data_detected"],
         general["working_data_detected"],
         uploaded_workbooks > 0,
 
@@ -666,6 +690,7 @@ def get_session_data_status() -> dict[str, Any]:
             has_working_data,
 
         "general_migration": general,
+        "data_comparison": comparison,
 
         "session_reset_generation":
             st.session_state.get(
@@ -704,6 +729,61 @@ def get_general_session_status() -> dict[str, Any]:
         "migration_result_available": state.get("result") is not None,
         "generated_export_available": state.get("import_export") is not None or state.get("report_export") is not None,
         "working_data_detected": bool(uploads or loaded or selected or active),
+    }
+
+
+def get_comparison_session_status() -> dict[str, Any]:
+    """Report counts and flags only; never expose workbook names or values.
+
+    Count one source per role, preferring retained provenance to live upload
+    widgets, then inspected metadata. Byte counts describe source sizes, not
+    process memory consumption. Widget keys alone do not imply working data.
+    """
+    state = st.session_state.get(COMPARISON_STATE_KEY, {})
+    if not isinstance(state, dict):
+        state = {}
+    provenance = state.get("provenance")
+    inspections = state.get("inspections", {})
+    headers = state.get("headers", {})
+    inspections = inspections if isinstance(inspections, dict) else {}
+    headers = headers if isinstance(headers, dict) else {}
+    generation = st.session_state.get(COMPARISON_RESET_GENERATION_KEY, 0)
+    sizes = []
+    for role in ("Old", "New", "Mapping"):
+        source = getattr(provenance, role.lower(), None)
+        content = getattr(source, "content", None)
+        if isinstance(content, bytes) and content:
+            sizes.append(len(content))
+            continue
+        upload = st.session_state.get(f"{COMPARISON_WIDGET_PREFIX}{generation}_upload_{role}")
+        size = getattr(upload, "size", None)
+        if type(size) is int and size > 0:
+            sizes.append(size)
+            continue
+        entry = inspections.get(role)
+        if isinstance(entry, tuple) and len(entry) == 2:
+            size = getattr(entry[1], "size_bytes", None)
+            if type(size) is int and size > 0:
+                sizes.append(size)
+    workbooks = state.get("workbooks")
+    loaded = sum(getattr(workbooks, name, None) is not None
+                 for name in ("old_data", "new_data", "mapping_data"))
+    active = any(state.get(k) is not None for k in (
+        "input_key", "workbooks", "provenance", "selection_key", "selection",
+        "result_key", "execution", "outcome", "artifact"))
+    return {
+        "uploaded_workbooks": len(sizes),
+        "uploaded_workbook_bytes": sum(sizes),
+        "loaded_worksheets": loaded,
+        "inspected_workbooks": len(inspections),
+        "inspected_headers": len(headers),
+        "comparison_result_available": state.get("execution") is not None,
+        "verification_available": state.get("outcome") is not None,
+        "generated_export_available": state.get("artifact") is not None,
+        "widget_keys": sum(isinstance(k, str) and k.startswith(COMPARISON_WIDGET_PREFIX)
+                           for k in st.session_state.keys()),
+        "working_data_detected": bool(sizes or inspections or headers or active),
+        "reset_generation": generation if type(generation) is int else 0,
     }
 
 
@@ -888,7 +968,7 @@ def render_sidebar_privacy_controls() -> None:
 
         st.warning(
             "This removes all current uploads, "
-            "configuration, migration results, "
+            "configuration, migration and comparison results, "
             "generated files, session history "
             "and dashboard statistics."
         )
@@ -1028,7 +1108,7 @@ def render_session_reset_notice() -> None:
         )
 
         st.caption(
-            "Uploaded workbooks, migration results, "
+            "Uploaded workbooks, migration and comparison results, "
             "matching reports, generated files, "
             "temporary history and dashboard statistics "
             "have been reset."
@@ -1278,7 +1358,7 @@ def render_quick_actions() -> None:
         "### Quick actions"
     )
 
-    columns = st.columns(4)
+    columns = st.columns(5)
 
     actions = (
         (
@@ -1296,6 +1376,7 @@ def render_quick_actions() -> None:
             "View session history",
             "Session History",
         ),
+        ("Open Data Comparison", "Data Comparison"),
     )
 
     for index, (label, destination) in enumerate(
@@ -1369,14 +1450,69 @@ def render_recent_activity() -> None:
 # 23. DASHBOARD PAGE
 # ==========================================================
 
+def render_comparison_dashboard() -> None:
+    """Display only the current comparison snapshot, without processing data."""
+    st.subheader("Data Comparison — current comparison")
+    state = st.session_state.get(COMPARISON_STATE_KEY)
+    if not isinstance(state, dict):
+        st.info("No completed Data Comparison in this session.")
+        return
+
+    execution = state.get("execution")
+    outcome = state.get("outcome")
+    result_key = state.get("result_key")
+    if (
+        execution is None or outcome is None
+        or not isinstance(result_key, tuple) or len(result_key) != 3
+        or state.get("input_key") is None
+        or result_key[0] != state.get("input_key")
+        or state.get("workbooks") is not execution.workbooks
+    ):
+        st.info("No completed Data Comparison in this session.")
+        return
+
+    result = outcome.result
+    counts = (
+        ("Old original rows", execution.workbooks.old_record_count),
+        ("New original rows", execution.workbooks.new_record_count),
+        ("Matched", result.matched_records),
+        ("Mismatched", result.mismatched_records),
+        ("Missing in New", result.missing_records),
+        ("Extra in New", result.extra_records),
+        ("Ambiguous", result.ambiguous_records),
+        ("Not comparable", result.not_comparable_records),
+    )
+    columns = st.columns(4)
+    for index, (label, count) in enumerate(counts):
+        with columns[index % 4]:
+            st.metric(label, f"{count:,}")
+    st.caption(
+        f"Mode: {result.config.mode.value} · Status: {outcome.status.value} · "
+        f"Within tolerance: {result.within_tolerance_records:,} · "
+        f"Unassigned: {len(result.old_unassigned_records) + len(result.new_unassigned_records):,} · "
+        f"Unselected: {len(execution.old_unselected_records) + len(execution.new_unselected_records):,}"
+    )
+    report = outcome.report
+    st.metric("Comparison integrity checks", f"{report.passed_checks}/{report.total_checks}")
+    if outcome.integrity_verified:
+        st.success("Comparison integrity verified. Data differences may still exist.")
+    else:
+        st.error("Comparison integrity verification failed. Export is blocked.")
+    st.caption(
+        "Latest completed comparison snapshot in this session, not cumulative history. "
+        "Match counts are comparison outcomes, not original physical row counts. "
+        "Return to Data Comparison to review inputs and generate verified reports."
+    )
+
+
 def render_dashboard() -> None:
     """Render the main application dashboard."""
 
     render_page_header(
         "Dashboard",
 
-        "Monitor matching performance and migration "
-        "activity within the current application session.",
+        "Monitor matching performance, migration activity and data "
+        "comparison within the current application session.",
     )
 
     st.caption(
@@ -1419,6 +1555,8 @@ def render_dashboard() -> None:
         st.caption(f"Current job status: {result.status.value}")
     else:
         st.info("No processed General Migration job in this session.")
+    st.divider()
+    render_comparison_dashboard()
     st.divider()
     render_recent_activity()
 
@@ -2017,7 +2155,7 @@ def render_privacy_settings() -> None:
                 "Enabled",
 
             "Observed status":
-                "Both migration export interfaces",
+                "All three module export interfaces",
         },
 
         {
@@ -2138,9 +2276,17 @@ def render_session_privacy_status() -> None:
     else:
 
         st.success(
-            "No working migration data detected "
+            "No working application data detected "
             "in the inspected session state."
         )
+
+    comparison = status["data_comparison"]
+    st.markdown("**Data Comparison — current session**")
+    a, b, c = st.columns(3)
+    a.metric("Comparison uploads / inspected sources", comparison["uploaded_workbooks"])
+    b.metric("Comparison loaded worksheets", comparison["loaded_worksheets"])
+    c.metric("Comparison report retained", "Yes" if comparison["generated_export_available"] else "No")
+    st.caption("Source counts can include retained inspection metadata. No workbook values or filenames are shown.")
 
     with st.expander(
         "Developer verification - Session data",
@@ -2537,6 +2683,9 @@ def render_selected_page(
 
         "General Migration":
             general_ui.render_general_migration,
+
+        "Data Comparison":
+            render_data_comparison,
 
         "Data Validation":
             render_data_validation,
