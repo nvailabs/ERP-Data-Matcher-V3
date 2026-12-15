@@ -1,19 +1,29 @@
 @echo off
-setlocal
-title ERP Target Matcher - Installation
+setlocal EnableExtensions DisableDelayedExpansion
+title ERP Data Matcher V3 - Installation
 
 cd /d "%~dp0" || goto failed
 
 echo ==========================================
-echo     ERP TARGET MATCHER - INSTALLATION
+echo     ERP DATA MATCHER V3 - INSTALLATION
 echo ==========================================
 echo.
 
 if not exist "app.py" goto failed
 if not exist "requirements.txt" goto failed
+if not exist "pages\excel_matching.py" goto failed
+if not exist "pages\general_migration.py" goto failed
+if not exist "pages\data_comparison.py" goto failed
+
+REM Install the source already supplied in this directory.
+REM No Git credentials, clone, checkout, or source update is performed.
+REM Stop the application before modifying its Python environment.
+powershell -NoProfile -NonInteractive -Command "try { if ([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -eq 8501 }) { exit 1 }; exit 0 } catch { exit 2 }"
+if errorlevel 1 goto app_running
 
 REM Check existing virtual environment.
 if exist ".venv\Scripts\python.exe" goto install_packages
+if exist ".venv" goto incomplete_venv
 
 echo Checking Python 3.14...
 
@@ -60,11 +70,11 @@ if errorlevel 1 goto failed
 echo.
 echo Verifying application syntax...
 
-"%PYTHON%" -m py_compile app.py
+"%PYTHON%" -m py_compile app.py pages\excel_matching.py pages\general_migration.py pages\data_comparison.py
 if errorlevel 1 goto failed
 
 echo Installation successful > ".venv\erp_matcher.ready"
-if errorlevel 1 goto failed
+if errorlevel 1 goto marker_failed
 
 echo.
 echo ==========================================
@@ -78,13 +88,30 @@ echo.
 if /i not "%~1"=="/nopause" pause
 exit /b 0
 
+:app_running
+echo.
+echo ERROR: Port 8501 is in use or could not be checked.
+echo Stop the application before installing or repairing dependencies.
+goto failed
+
+:incomplete_venv
+echo.
+echo ERROR: An existing .venv directory has no Python executable.
+echo Contact the IT team before repairing or replacing it.
+goto failed
+
 :python_missing
 echo.
 echo ERROR: Python 3.14 is required.
-echo Recommended version: Python 3.14.2
+echo Tested development version: Python 3.14.10
 echo Download Python from https://www.python.org/downloads/
 echo If an incompatible virtual environment exists,
 echo contact the development team before replacing it.
+goto failed
+
+:marker_failed
+if exist ".venv\erp_matcher.ready" del /q ".venv\erp_matcher.ready"
+if exist ".venv\erp_matcher.ready" echo WARNING: Could not remove readiness marker. Do not launch.
 goto failed
 
 :failed
