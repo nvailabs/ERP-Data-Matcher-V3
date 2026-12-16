@@ -88,6 +88,7 @@ from core.general_migration.excel_reader import (
     MAX_EXPANDED_BYTES as GENERAL_MAX_EXPANDED_BYTES,
 )
 from core.general_migration.models import GeneralMigrationResult
+from core.static_value_mapping.enhanced_migration_engine import EnhancedMigrationResult
 
 
 # ==========================================================
@@ -718,9 +719,10 @@ def get_general_session_status() -> dict[str, Any]:
     loaded = sum(inputs.get(role) is not None for role in general_ui.WORKBOOK_ROLES) if isinstance(inputs, dict) else 0
     configuration = state.get("configuration", {})
     selected = isinstance(configuration, dict) and any(
-        configuration.get(k) is not None for k in ("mapping_source_column", "mapping_destination_column"))
+        configuration.get(k) is not None for k in ("mapping_source_column", "mapping_destination_column", "mapping_type_column"))
     active = any(state.get(k) is not None for k in (
-        "inputs", "config", "mapping_plan", "result", "import_export", "report_export", "input_signature", "export_signature"))
+        "inputs", "config", "mapping_plan", "result", "import_export", "report_export", "input_signature", "export_signature",
+        "enhanced_preview_plan", "enhanced_preview_signature", "enhanced_preview_error", "enhanced_integrity_report"))
     return {
         "uploaded_workbooks": len(uploads),
         "uploaded_workbook_bytes": sum(map(len, uploads)),
@@ -1553,6 +1555,14 @@ def render_dashboard() -> None:
         c.metric("Populated cells", f"{result.populated_cells:,}")
         d.metric("Integrity checks", f"{result.integrity_report.passed_checks}/{result.integrity_report.total_checks}")
         st.caption(f"Current job status: {result.status.value}")
+    elif isinstance(result, EnhancedMigrationResult) and general_ui.enhanced_context_is_current(state):
+        report = state["enhanced_integrity_report"]
+        a, b, c, d = st.columns(4)
+        a.metric("Source records", f"{result.total_records:,}")
+        b.metric("Mapped columns", f"{result.mapped_columns}/{result.total_columns}")
+        c.metric("Static columns", f"{result.static_columns}/{result.total_columns}")
+        d.metric("Integrity checks", f"{sum(check.passed for check in report.checks)}/{len(report.checks)}")
+        st.caption("Current job status: Enhanced Mapping — integrity verified.")
     else:
         st.info("No processed General Migration job in this session.")
     st.divider()
@@ -1576,12 +1586,55 @@ def render_data_validation() -> None:
         if isinstance(result, GeneralMigrationResult):
             general_ui.render_migration_metrics(result)
             general_ui.render_result_validation(state, result)
+        elif state.get("configuration", {}).get("mapping_mode") == general_ui.MAPPING_MODE_ENHANCED:
+            if isinstance(result, EnhancedMigrationResult):
+                if general_ui.enhanced_context_is_current(state):
+                    render_enhanced_validation_summary(state)
+                else:
+                    st.info("No current verified Enhanced Migration result.")
+            elif state.get("enhanced_preview_plan") is not None or state.get("enhanced_preview_error"):
+                general_ui.render_enhanced_mapping_preview(state)
+            else:
+                st.info("No Enhanced Mapping validation results available.")
         elif state.get("mapping_plan") is not None:
             general_ui.render_blocked_mapping_plan(state)
         else:
             st.info("No General Migration validation results available.")
         st.button("Open General Migration", key="validation_open_general",
                   on_click=navigate_to, args=("General Migration",))
+
+
+def render_enhanced_validation_summary(state: dict) -> None:
+    """Show verified enhanced metadata without rendering export controls or raw values."""
+    if not general_ui.enhanced_context_is_current(state):
+        st.info("No current verified Enhanced Migration result.")
+        return
+    result = state["result"]
+    report = state["enhanced_integrity_report"]
+    st.success("Enhanced Migration — independent integrity verification passed.")
+    a, b, c, d = st.columns(4)
+    a.metric("Records", result.total_records)
+    b.metric("Mapped columns", result.mapped_columns)
+    c.metric("Static columns", result.static_columns)
+    d.metric("Unmapped columns", result.unmapped_columns)
+    st.dataframe(pd.DataFrame([
+        {"Check": check.code, "Status": "Passed" if check.passed else "Failed"}
+        for check in report.checks
+    ]), hide_index=True)
+    findings = report.findings
+    st.caption(f"{len(findings):,} integrity findings. Codes and coordinates only.")
+    if findings:
+        size = general_ui.DETAIL_PAGE_SIZE
+        pages = (len(findings) + size - 1) // size
+        page = int(st.number_input("Integrity findings page", min_value=1, max_value=pages,
+            value=1, step=1, key=general_ui.widget_key(state, "app_enhanced_validation_page"))) if pages > 1 else 1
+        start = (page - 1) * size
+        st.dataframe(pd.DataFrame([
+            {"Severity": f.severity.value, "Code": f.code,
+             "Source row": f.source_excel_row, "Source column": f.source_excel_column,
+             "Destination row": f.destination_excel_row, "Destination column": f.destination_excel_column}
+            for f in findings[start:start + size]
+        ]), hide_index=True)
 
 
 def render_target_validation() -> None:
@@ -2474,10 +2527,11 @@ def render_help_guide() -> None:
     st.markdown("""
 1. Upload old ERP data, an empty ERPNext XLSX template and a column mapping workbook.
 2. Select worksheets, header rows and first data rows.
-3. Select the mapping workbook columns containing source and ERPNext header names.
-4. Click **Confirm & Process Migration**.
-5. Review mappings, warnings and integrity checks.
-6. Click **Generate Verified Excel Files** and download both files.
+3. Choose **Standard Mapping** (default) or **Enhanced Mapping**.
+4. Standard Mapping uses two columns: source and ERPNext header references. Enhanced Mapping uses three distinct columns: source reference or static value, ERPNext destination reference and Type.
+5. In Enhanced Mapping, use Map (or blank Type) for source references and Static for constants. Completely blank source records receive no static values. Validate Enhanced Mapping before processing.
+6. Click **Confirm & Process Migration**. Review mappings, warnings and independent integrity checks.
+7. Review and acknowledge applicable warnings, then click **Generate Verified Excel Files** and download both files after verification. Enhanced audit reports show assignment metadata, not raw static constants or migrated record values.
 """)
     st.button("Open General Migration", key="help_open_general", on_click=navigate_to, args=("General Migration",))
     st.divider()

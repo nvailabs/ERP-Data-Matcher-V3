@@ -1,4 +1,3 @@
-
 """
 ERP Data Migration Assistant - General Migration User Interface.
 
@@ -27,6 +26,7 @@ This page operates independently of Target Migration.
 from __future__ import annotations
 
 import hashlib
+import re
 import sys
 
 from pathlib import Path
@@ -60,6 +60,7 @@ from core.general_migration.models import (
     GeneralMigrationConfig,
     GeneralMigrationError,
     GeneralMigrationResult,
+    IntegrityReport,
     ValidationSeverity,
 )
 
@@ -103,11 +104,34 @@ from core.general_migration.migration_report import (
 )
 
 
+from core.static_value_mapping.enhanced_migration_engine import (
+    EnhancedMigrationResult, execute_enhanced_migration,
+)
+from core.static_value_mapping.enhanced_integrity_validator import (
+    REQUIRED_ENHANCED_INTEGRITY_CHECKS, validate_enhanced_migration,
+)
+from core.static_value_mapping.enhanced_exporter import (
+    EnhancedExportResult, EXPORT_CHECKS, export_enhanced_migration,
+)
+from core.static_value_mapping.enhanced_migration_report import (
+    EnhancedReportExportResult, export_enhanced_migration_report,
+)
+from core.static_value_mapping.models import EnhancedMappingConfig
+from core.static_value_mapping.mapping_reader import read_enhanced_mapping_workbook
+from core.static_value_mapping.mapping_engine import (
+    EnhancedMappingPlan,
+    build_enhanced_mapping_plan,
+)
+
+
 # ==========================================================
 # 3. CONSTANTS
 # ==========================================================
 
 PAGE_VERSION = "1.0.0"
+
+MAPPING_MODE_STANDARD = "Standard Mapping"
+MAPPING_MODE_ENHANCED = "Enhanced Mapping"
 
 SESSION_PREFIX = "general_migration_"
 
@@ -197,6 +221,8 @@ def create_empty_role_state(
 def create_default_configuration() -> dict:
 
     return {
+        "mapping_mode": MAPPING_MODE_STANDARD,
+        "mapping_type_column": None,
         "mapping_source_column": None,
 
         "mapping_destination_column": None,
@@ -235,8 +261,12 @@ def create_initial_state(
         "config": None,
 
         "mapping_plan": None,
+        "enhanced_preview_plan": None,
+        "enhanced_preview_signature": None,
+        "enhanced_preview_error": None,
 
         "result": None,
+        "enhanced_integrity_report": None,
 
         "import_export": None,
 
@@ -291,6 +321,15 @@ def initialize_session_state() -> dict:
         )
 
         st.session_state[STATE_KEY] = state
+
+    # Upgrade older live sessions conservatively; do not retain stale results.
+    configuration = state.get("configuration")
+    if isinstance(configuration, dict) and (
+        "mapping_mode" not in configuration
+        or "mapping_type_column" not in configuration
+    ):
+        state["configuration"] = {**create_default_configuration(), **configuration}
+        invalidate_migration_results(state)
 
     return state
 
@@ -378,8 +417,12 @@ def invalidate_migration_results(
     state["config"] = None
 
     state["mapping_plan"] = None
+    state["enhanced_preview_plan"] = None
+    state["enhanced_preview_signature"] = None
+    state["enhanced_preview_error"] = None
 
     state["result"] = None
+    state["enhanced_integrity_report"] = None
 
     state["processing_error"] = None
 
@@ -407,6 +450,8 @@ def reset_mapping_configuration(
     state["configuration"][
         "mapping_destination_column"
     ] = None
+
+    state["configuration"]["mapping_type_column"] = None
 
     state["configuration_nonce"] += 1
 
@@ -753,7 +798,11 @@ def update_configuration(
         **values,
     }
 
-    if updated == current:
+    # Configuration values must match in both type and value.
+    if updated.keys() == current.keys() and all(
+        type(value) is type(current[key]) and value == current[key]
+        for key, value in updated.items()
+    ):
 
         return
 
@@ -786,18 +835,28 @@ def configuration_is_complete(
         if column.has_header
     }
 
+    mode = config.get("mapping_mode", MAPPING_MODE_STANDARD)
+    positions = (source_column, destination_column)
+    if mode == MAPPING_MODE_ENHANCED:
+        positions += (config.get("mapping_type_column"),)
+    elif mode != MAPPING_MODE_STANDARD:
+        return False
+
     return (
-        type(source_column) is int
-        and type(destination_column) is int
-        and source_column in valid_positions
-        and destination_column in valid_positions
-        and source_column != destination_column
+        all(type(position) is int and position in valid_positions
+            for position in positions)
+        and len(set(positions)) == len(positions)
     )
 
 
 def build_general_migration_config(
     state: dict,
 ) -> GeneralMigrationConfig:
+
+    if state["configuration"].get("mapping_mode", MAPPING_MODE_STANDARD) != MAPPING_MODE_STANDARD:
+        raise GeneralMigrationInterfaceError(
+            "Use the enhanced mapping processing workflow."
+        )
 
     if not configuration_is_complete(state):
 
@@ -830,6 +889,24 @@ def build_general_migration_config(
         block_missing_source_columns=(
             values["block_missing_source_columns"]
         ),
+    )
+
+
+def build_enhanced_migration_config(state: dict) -> EnhancedMappingConfig:
+    """Use the backend's typed, physical-column configuration."""
+    values = state["configuration"]
+    if (values.get("mapping_mode") != MAPPING_MODE_ENHANCED
+            or not configuration_is_complete(state)):
+        raise GeneralMigrationInterfaceError(
+            "Select three distinct enhanced mapping columns."
+        )
+    return EnhancedMappingConfig(
+        mapping_source_column=values["mapping_source_column"],
+        mapping_destination_column=values["mapping_destination_column"],
+        mapping_type_column=values["mapping_type_column"],
+        case_sensitive_headers=values["case_sensitive_headers"],
+        trim_header_whitespace=values["trim_header_whitespace"],
+        block_missing_source_columns=values["block_missing_source_columns"],
     )
 
 
@@ -939,9 +1016,169 @@ def load_migration_inputs(
     }
 
 
+def load_enhanced_migration_inputs(state: dict, config: EnhancedMappingConfig) -> dict:
+    """Read original bytes through the existing safe workbook readers."""
+    if not all_workbooks_are_ready(state):
+        raise GeneralMigrationInterfaceError("All three workbooks must be ready.")
+    if config != build_enhanced_migration_config(state):
+        raise GeneralMigrationInterfaceError("Enhanced configuration changed.")
+
+    source_role = state["roles"]["source"]
+
+    template_role = state["roles"]["template"]
+
+    mapping_role = state["roles"]["mapping"]
+
+    source = read_source_workbook(
+        content=source_role["content"],
+        filename=source_role["filename"],
+        sheet_name=source_role["sheet_name"],
+        header_row=source_role["header_row"],
+        data_start_row=source_role["data_start_row"],
+    )
+
+    template = read_template_workbook(
+        content=template_role["content"],
+        filename=template_role["filename"],
+        sheet_name=template_role["sheet_name"],
+        header_row=template_role["header_row"],
+        data_start_row=template_role["data_start_row"],
+    )
+
+    mapping = read_enhanced_mapping_workbook(
+        content=mapping_role["content"],
+        filename=mapping_role["filename"],
+        sheet_name=mapping_role["sheet_name"],
+        config=config,
+        header_row=mapping_role["header_row"],
+        data_start_row=mapping_role["data_start_row"],
+    )
+    return {"source": source, "template": template, "mapping": mapping}
+
+
+def validate_enhanced_mapping_preview(state: dict) -> bool:
+    """Resolve assignments only. Never execute migration or authorize export."""
+    if state["processing"] or state["exporting"]:
+        return False
+    invalidate_migration_results(state)
+    state["processing"] = True
+    try:
+        config = build_enhanced_migration_config(state)
+        signature = build_input_signature(state)
+        inputs = load_enhanced_migration_inputs(state, config)
+        plan = build_enhanced_mapping_plan(
+            inputs["source"], inputs["template"], inputs["mapping"], config,
+        )
+        if signature != build_input_signature(state):
+            raise GeneralMigrationInterfaceError("Enhanced inputs changed during validation.")
+        if not isinstance(plan, EnhancedMappingPlan):
+            raise GeneralMigrationInterfaceError("Invalid enhanced mapping plan.")
+        state["enhanced_preview_plan"] = plan
+        state["enhanced_preview_signature"] = signature
+        return plan.can_process
+    except Exception as exc:
+        # Never expose exception contents, workbook values or local paths.
+        # A backend mapping-row prefix is safe to report as a coordinate only.
+        match = re.match(r"Mapping workbook row ([0-9]{1,7}):", str(exc))
+        location = ""
+        if match and 1 <= int(match.group(1)) <= EXCEL_MAX_ROWS:
+            location = f" (mapping workbook row {int(match.group(1))})"
+        invalidate_migration_results(state)
+        state["enhanced_preview_error"] = (
+            "Enhanced mapping validation could not be completed" + location
+            + ". Check workbook structure, column selections, Map/Static types and value safety."
+        )
+        return False
+    finally:
+        state["processing"] = False
+
+
 # ==========================================================
 # 20. MIGRATION PROCESSING WORKFLOW
 # ==========================================================
+
+def enhanced_preview_is_current(state: dict) -> bool:
+    plan = state.get("enhanced_preview_plan")
+    return (state["configuration"].get("mapping_mode") == MAPPING_MODE_ENHANCED
+            and all_workbooks_are_ready(state) and configuration_is_complete(state)
+            and isinstance(plan, EnhancedMappingPlan) and plan.can_process
+            and state.get("enhanced_preview_signature") == build_input_signature(state))
+
+
+def enhanced_report_is_verified(report) -> bool:
+    return (isinstance(report, IntegrityReport) and report.integrity_verified is True
+            and tuple(c.code for c in report.checks) == REQUIRED_ENHANCED_INTEGRITY_CHECKS
+            and not any(f.severity is ValidationSeverity.ERROR for f in report.findings))
+
+
+def process_enhanced_migration(state: dict, stage_callback=None) -> bool:
+    """Re-read and resolve original inputs; publish only independently verified results."""
+    if state["processing"] or state["exporting"]:
+        return False
+    if not enhanced_preview_is_current(state):
+        invalidate_migration_results(state)
+        state["processing_error"] = "Validate the current enhanced mapping before processing."
+        return False
+    preview = state["enhanced_preview_plan"]
+    signature = build_input_signature(state)
+    invalidate_migration_results(state)
+    state["processing"] = True
+    def notify(message):
+        if stage_callback is not None:
+            stage_callback(message)
+    try:
+        notify("Reading original Excel data...")
+        config = build_enhanced_migration_config(state)
+        inputs = load_enhanced_migration_inputs(state, config)
+        source, template, mapping = (inputs[k] for k in ("source", "template", "mapping"))
+        notify("Revalidating enhanced assignments...")
+        plan = build_enhanced_mapping_plan(source, template, mapping, config)
+        if not plan.can_process or plan != preview:
+            raise GeneralMigrationInterfaceError("Enhanced mapping changed or is blocked.")
+        notify("Transferring authorized Map and Static assignments...")
+        result = execute_enhanced_migration(source, template, mapping, config)
+        if not isinstance(result, EnhancedMigrationResult) or result.mapping_plan != plan:
+            raise GeneralMigrationInterfaceError("Invalid enhanced migration result.")
+        notify("Performing independent integrity checks...")
+        report = validate_enhanced_migration(source, template, mapping, config, result)
+        if not enhanced_report_is_verified(report):
+            raise GeneralMigrationInterfaceError("Enhanced integrity verification failed.")
+        if signature != build_input_signature(state):
+            raise GeneralMigrationInterfaceError("Enhanced inputs changed during processing.")
+        import_filename = build_import_filename(template.reference.filename)
+        report_filename = build_report_filename(import_filename)
+        state.update(import_filename=import_filename, report_filename=report_filename,
+                     inputs=inputs, config=config, mapping_plan=plan, result=result,
+                     enhanced_integrity_report=report, input_signature=signature,
+                     screen=SCREEN_EXPORT)
+        return True
+    except Exception:
+        invalidate_migration_results(state)
+        state["processing_error"] = (
+            "Enhanced migration or independent verification failed. "
+            "Review the original workbooks and validate the mapping again.")
+        return False
+    finally:
+        state["processing"] = False
+
+
+def enhanced_context_is_current(state: dict) -> bool:
+    """Results display gate only; legacy export authorization stays separate."""
+    try:
+        result, inputs, config = state["result"], state["inputs"], state["config"]
+        return (isinstance(result, EnhancedMigrationResult)
+                and isinstance(inputs, dict) and isinstance(config, EnhancedMappingConfig)
+                and all_workbooks_are_ready(state) and configuration_is_complete(state)
+                and config == build_enhanced_migration_config(state)
+                and state["input_signature"] == build_input_signature(state)
+                and result.mapping_plan == state["mapping_plan"] and result.mapping_plan.can_process
+                and result.source_reference == inputs["source"].reference
+                and result.template_reference == inputs["template"].reference
+                and result.mapping_reference == inputs["mapping"].reference
+                and enhanced_report_is_verified(state.get("enhanced_integrity_report")))
+    except Exception:
+        return False
+
 
 def process_general_migration(
     state: dict,
@@ -963,6 +1200,9 @@ def process_general_migration(
             stage_callback(message)
 
     try:
+
+        if state["configuration"].get("mapping_mode", MAPPING_MODE_STANDARD) != MAPPING_MODE_STANDARD:
+            raise GeneralMigrationInterfaceError("Use the enhanced mapping processing workflow.")
 
         notify("Validating workbook selections...")
 
@@ -1518,9 +1758,105 @@ def generate_verified_files(
 # 26. CURRENT EXPORT AVAILABILITY
 # ==========================================================
 
+def verify_enhanced_export_pair(state: dict, imported, reported) -> None:
+    """Check the complete pair, bound to the current independently verified result."""
+    if not enhanced_context_is_current(state):
+        raise GeneralMigrationInterfaceError("Enhanced migration context is stale.")
+    result = state["result"]
+    if (not isinstance(imported, EnhancedExportResult)
+            or not isinstance(reported, EnhancedReportExportResult)
+            or imported.integrity_verified is not True
+            or reported.integrity_verified is not True
+            or imported.verified_result is not result
+            or imported.verification_checks != EXPORT_CHECKS
+            or not enhanced_report_is_verified(imported.integrity_report)
+            or imported.integrity_report != state["enhanced_integrity_report"]):
+        raise GeneralMigrationInterfaceError("Enhanced export verification failed.")
+    names = validate_export_filenames(state)
+    files = (imported.import_file, reported.report_file)
+    for file, name in zip(files, names, strict=True):
+        if (file.filename != name or type(file.content) is not bytes or not file.content
+                or hashlib.sha256(file.content).hexdigest() != file.checksum):
+            raise GeneralMigrationInterfaceError("Enhanced export file verification failed.")
+    if (reported.report.import_checksum != imported.import_file.checksum
+            or type(imported.written_cells) is not int
+            or imported.written_cells != result.summary()["populated_cells"]
+            or type(imported.verified_cells) is not int
+            or imported.verified_cells != result.total_records * result.total_columns
+            or type(reported.verified_cells) is not int
+            or reported.verified_cells != sum((t.row_count + 1) * t.column_count
+                                              for t in reported.report.tables)):
+        raise GeneralMigrationInterfaceError("Enhanced export counts or linkage failed.")
+    if len(reported.report.tables) != 10:
+        raise GeneralMigrationInterfaceError("Enhanced audit report tables are incomplete.")
+
+
+def generate_verified_enhanced_files(state: dict, warnings_acknowledged: bool = False,
+                                     stage_callback=None) -> bool:
+    """Publish neither file until fresh backend verification of both succeeds."""
+    if state["processing"] or state["exporting"]:
+        return False
+    invalidate_export_results(state)
+    state["exporting"] = True
+    def notify(message):
+        if stage_callback is not None:
+            stage_callback(message)
+    try:
+        if type(warnings_acknowledged) is not bool or not enhanced_context_is_current(state):
+            raise GeneralMigrationInterfaceError("Invalid enhanced export context.")
+        if (any(f.severity is ValidationSeverity.WARNING
+                for f in state["enhanced_integrity_report"].findings)
+                and not warnings_acknowledged):
+            raise GeneralMigrationInterfaceError("Warning acknowledgement required.")
+        import_name, report_name = validate_export_filenames(state)
+        signature = build_export_signature(state)
+        result = state["result"]
+        inputs = state["inputs"]
+        options = GeneralExportOptions(output_filename=import_name,
+                                       warnings_acknowledged=warnings_acknowledged)
+        kwargs = {**{f"{role}_content": state["roles"][role]["content"]
+                    for role in WORKBOOK_ROLES},
+                  **{role: inputs[role] for role in WORKBOOK_ROLES},
+                  "config": state["config"], "options": options}
+        notify("Generating and independently verifying enhanced import workbook...")
+        imported = export_enhanced_migration(result=result, **kwargs)
+        notify("Generating and verifying enhanced audit report...")
+        reported = export_enhanced_migration_report(export_result=imported,
+                                                     filename=report_name, **kwargs)
+        notify("Verifying both enhanced files...")
+        if signature != build_export_signature(state):
+            raise GeneralMigrationInterfaceError("Enhanced export context changed.")
+        verify_enhanced_export_pair(state, imported, reported)
+        state.update(import_export=imported, report_export=reported, export_signature=signature)
+        return True
+    except Exception:
+        invalidate_export_results(state)
+        state["export_error"] = ("Enhanced Excel files could not be generated and verified. "
+                                 "Review warnings, filenames and workbook safety. "
+                                 "Neither file has been released for download.")
+        return False
+    finally:
+        state["exporting"] = False
+
+
+def enhanced_exports_are_available(state: dict) -> bool:
+    try:
+        if state["processing"] or state["exporting"]:
+            return False
+        if state["export_signature"] != build_export_signature(state):
+            return False
+        verify_enhanced_export_pair(state, state["import_export"], state["report_export"])
+        return True
+    except Exception:
+        return False
+
+
 def exports_are_available(
     state: dict,
 ) -> bool:
+
+    if state.get("configuration", {}).get("mapping_mode") == MAPPING_MODE_ENHANCED:
+        return enhanced_exports_are_available(state)
 
     imported = state["import_export"]
 
@@ -1882,6 +2218,7 @@ def render_mapping_configuration(
 ) -> None:
 
     mapping_role = state["roles"]["mapping"]
+    enhanced = state["configuration"].get("mapping_mode") == MAPPING_MODE_ENHANCED
 
     if not workbook_is_ready(mapping_role):
 
@@ -1892,6 +2229,8 @@ def render_mapping_configuration(
     )
 
     st.caption(
+        "Select the source reference or static value, template reference, "
+        "and mapping type columns." if enhanced else
         "Select the two columns in the mapping workbook "
         "that contain old ERP and ERPNext header names."
     )
@@ -1930,12 +2269,13 @@ def render_mapping_configuration(
             else 0
         )
 
-    left, right = st.columns(2)
+    controls = st.columns(3 if enhanced else 2)
+    left, right = controls[:2]
 
     with left:
 
         source_column = st.selectbox(
-            "Source Column Reference",
+            "Source Reference / Static Value" if enhanced else "Source Column Reference",
 
             options=options,
 
@@ -1953,7 +2293,8 @@ def render_mapping_configuration(
             ),
 
             help=(
-                "Mapping workbook column containing "
+                "Mapping workbook column containing source headers or typed static values."
+                if enhanced else "Mapping workbook column containing "
                 "original ePROMIS header names."
             ),
         )
@@ -1984,9 +2325,22 @@ def render_mapping_configuration(
             ),
         )
 
+    type_column = None
+    if enhanced:
+        with controls[2]:
+            type_column = st.selectbox(
+                "Mapping Type Column",
+                options=options,
+                index=option_index(current.get("mapping_type_column")),
+                format_func=format_option,
+                key=configuration_widget_key(state, "type_column"),
+                help="Map or Static. Blank type cells default to Map.",
+            )
+
     update_configuration(
         state,
         {
+            "mapping_type_column": type_column,
             "mapping_source_column":
                 source_column,
 
@@ -2004,6 +2358,8 @@ def render_mapping_configuration(
             "Source and template references "
             "must use different columns."
         )
+    elif enhanced and type_column is not None and type_column in (source_column, destination_column):
+        st.error("Source, template and type references must use different columns.")
 
 
 # ==========================================================
@@ -2298,6 +2654,65 @@ def render_blocked_mapping_plan(
     )
 
 
+def render_enhanced_mapping_preview(state: dict) -> None:
+    """Display assignment metadata only, never the raw static constants."""
+    if state.get("enhanced_preview_error"):
+        st.error(state["enhanced_preview_error"])
+    plan = state.get("enhanced_preview_plan")
+    if not isinstance(plan, EnhancedMappingPlan):
+        return
+    if (state["configuration"].get("mapping_mode") != MAPPING_MODE_ENHANCED
+            or not all_workbooks_are_ready(state)
+            or not configuration_is_complete(state)
+            or state.get("enhanced_preview_signature") != build_input_signature(state)):
+        invalidate_migration_results(state)
+        return
+    st.subheader("Enhanced Mapping Validation")
+    if plan.can_process:
+        st.success("Mapping resolution passed. You may process the migration. Export remains disabled.")
+    else:
+        st.error("Mapping resolution contains blocking issues.")
+    metrics = st.columns(4)
+    for control, label, value in zip(metrics,
+        ("Mapped columns", "Static columns", "Unmapped columns", "Blocking errors"),
+        (plan.mapped_columns, plan.static_columns, plan.unmapped_columns,
+         sum(f.severity is ValidationSeverity.ERROR for f in plan.findings)), strict=True):
+        control.metric(label, value)
+    st.caption("Assignment metadata only. Static values and original record values are not displayed.")
+    page_count = max(1, (len(plan.columns) + DETAIL_PAGE_SIZE - 1) // DETAIL_PAGE_SIZE)
+    page = 1
+    if page_count > 1:
+        page = int(st.number_input("Assignment page", min_value=1, max_value=page_count,
+            value=1, step=1, key=widget_key(state, "enhanced_assignment_page")))
+    start = (page - 1) * DETAIL_PAGE_SIZE
+    st.dataframe(pd.DataFrame([
+        {"Destination column": c.destination_column.name,
+         "Destination position": c.destination_column.excel_column,
+         "Assignment": "Static" if c.is_static else "Map" if c.is_mapped else "Unresolved",
+         "Source position": c.source_column.excel_column if c.source_column else None,
+         "Status": "Static" if c.is_static else c.status.value,
+         "Static type": ("Blank" if c.static_cell.is_blank else type(c.static_cell.value).__name__) if c.is_static else None,
+         "Mapping rows": ", ".join(map(str, c.mapping_excel_rows[:20])) + (" …" if len(c.mapping_excel_rows) > 20 else "")}
+        for c in plan.columns[start:start + DETAIL_PAGE_SIZE]
+    ]), hide_index=True)
+    if plan.findings:
+        st.caption(f"{len(plan.findings):,} mapping findings. Codes and coordinates only.")
+        finding_pages = (len(plan.findings) + DETAIL_PAGE_SIZE - 1) // DETAIL_PAGE_SIZE
+        finding_page = 1
+        if finding_pages > 1:
+            finding_page = int(st.number_input("Mapping findings page", min_value=1,
+                max_value=finding_pages, value=1, step=1,
+                key=widget_key(state, "enhanced_findings_page")))
+        offset = (finding_page - 1) * DETAIL_PAGE_SIZE
+        st.dataframe(pd.DataFrame([
+            {"Severity": f.severity.value, "Code": f.code,
+             "Source row": f.source_excel_row, "Source column": f.source_excel_column,
+             "Destination row": f.destination_excel_row,
+             "Destination column": f.destination_excel_column}
+            for f in plan.findings[offset:offset + DETAIL_PAGE_SIZE]
+        ]), hide_index=True)
+
+
 # ==========================================================
 # 35. SCREEN 1 - UPLOAD AND PROCESS
 # ==========================================================
@@ -2305,6 +2720,22 @@ def render_blocked_mapping_plan(
 def render_upload_screen(
     state: dict,
 ) -> None:
+
+    current_mode = state["configuration"].get("mapping_mode", MAPPING_MODE_STANDARD)
+    modes = (MAPPING_MODE_STANDARD, MAPPING_MODE_ENHANCED)
+    mode = st.radio(
+        "Mapping Mode", modes,
+        index=modes.index(current_mode) if current_mode in modes else 0,
+        key=widget_key(state, "mapping_mode"),
+        horizontal=True,
+    )
+    if mode != current_mode:
+        update_configuration(state, {"mapping_mode": mode})
+        reset_mapping_configuration(state)
+
+    enhanced = mode == MAPPING_MODE_ENHANCED
+    if enhanced:
+        st.info("Validate Enhanced Mapping before processing. Both Excel files require successful verification before download.")
 
     render_workbook_uploads(state)
 
@@ -2316,16 +2747,29 @@ def render_upload_screen(
             state
         )
 
+    if enhanced:
+        preview_ready = (all_workbooks_are_ready(state)
+                         and configuration_is_complete(state)
+                         and not state["processing"] and not state["exporting"])
+        if st.button("Validate Enhanced Mapping", type="primary",
+                     key=widget_key(state, "validate_enhanced"),
+                     disabled=not preview_ready, use_container_width=True):
+            with st.spinner("Validating enhanced mapping workbook..."):
+                validate_enhanced_mapping_preview(state)
+        render_enhanced_mapping_preview(state)
+
     ready = (
         all_workbooks_are_ready(state)
         and configuration_is_complete(state)
         and not state["processing"]
+        and (not enhanced or (not state["exporting"] and enhanced_preview_is_current(state)))
     )
 
     if not ready:
 
         st.caption(
-            "Upload all three workbooks and select "
+            "Select three distinct mapping columns and validate the current enhanced mapping."
+            if enhanced else "Upload all three workbooks and select "
             "the source and template column references."
         )
 
@@ -2356,7 +2800,8 @@ def render_upload_screen(
                     state="running",
                 )
 
-            completed = process_general_migration(
+            processor = process_enhanced_migration if enhanced else process_general_migration
+            completed = processor(
                 state,
                 stage_callback=update_status,
             )
@@ -2837,7 +3282,10 @@ def render_output_filename_controls(
 
     except GeneralMigrationError as exc:
 
-        st.error(str(exc))
+        if state["configuration"].get("mapping_mode") == MAPPING_MODE_ENHANCED:
+            st.error("Invalid or conflicting output filenames. Use two distinct XLSX filenames that differ from the original uploads.")
+        else:
+            st.error(str(exc))
 
         return False
 
@@ -3144,9 +3592,99 @@ def return_to_input_editing(
 # 44. SCREEN 2 - RESULTS AND EXPORT
 # ==========================================================
 
+def render_enhanced_export_controls(state: dict) -> None:
+    st.subheader("Export Verified Excel Files")
+    if not enhanced_context_is_current(state):
+        invalidate_export_results(state)
+        st.error("Process and verify the current enhanced migration again.")
+        return
+    # Do not display backend exceptions or raw values on the enhanced path.
+    filenames_valid = render_output_filename_controls(state)
+    if enhanced_exports_are_available(state):
+        render_download_controls(state)
+        return
+    if state["import_export"] is not None or state["report_export"] is not None:
+        invalidate_export_results(state)
+    warnings = any(f.severity is ValidationSeverity.WARNING
+                   for f in state["enhanced_integrity_report"].findings)
+    if warnings:
+        st.warning("Review the integrity findings. By clicking Generate Verified Excel Files, "
+                   "you acknowledge the displayed warnings, including any required lossless "
+                   "numeric text representation.")
+    if st.button("Generate Verified Excel Files", type="primary",
+                 disabled=not filenames_valid or state["exporting"] or state["processing"],
+                 key=widget_key(state, "enhanced_generate_files"), use_container_width=True):
+        with st.status("Generating verified enhanced Excel files...", expanded=True) as status:
+            def update_status(message):
+                status.update(label=message, state="running")
+            completed = generate_verified_enhanced_files(
+                state, warnings_acknowledged=warnings, stage_callback=update_status)
+            status.update(label="Both files generated and verified" if completed else "Excel generation failed",
+                          state="complete" if completed else "error", expanded=not completed)
+        if completed:
+            st.rerun()
+    if state["export_error"]:
+        st.error(state["export_error"])
+    st.caption("Both files must pass verification before either download is released.")
+
+
+def render_enhanced_results_screen(state: dict) -> None:
+    if not enhanced_context_is_current(state):
+        return_to_input_editing(state)
+        st.rerun()
+        return
+    result = state["result"]
+    report = state["enhanced_integrity_report"]
+    title_column, edit_column = st.columns([4, 1])
+    with title_column:
+        st.subheader("Enhanced Migration Results")
+    with edit_column:
+        if st.button("Edit Inputs", key=widget_key(state, "edit_inputs")):
+            return_to_input_editing(state)
+            st.rerun()
+            return
+    st.success("Independent in-memory integrity verification passed.")
+    metrics = st.columns(4)
+    for control, label, value in zip(metrics,
+            ("Records", "Mapped columns", "Static columns", "Unmapped columns"),
+            (result.total_records, result.mapped_columns, result.static_columns, result.unmapped_columns),
+            strict=True):
+        control.metric(label, value)
+    stats = result.summary()
+    cells = st.columns(3)
+    for control, label, key in zip(cells,
+            ("Populated Map cells", "Populated Static cells", "Blank cells"),
+            ("populated_mapped_cells", "populated_static_cells", "blank_cells"), strict=True):
+        control.metric(label, stats[key])
+    warnings = sum(f.severity is ValidationSeverity.WARNING for f in report.findings)
+    if warnings:
+        st.warning(f"{warnings:,} integrity warnings require review before export.")
+    st.caption("Metadata only. Original record values and static constants are not displayed.")
+    with st.expander("Independent integrity verification", expanded=True):
+        st.dataframe(pd.DataFrame([{"Check": c.code, "Status": "Passed" if c.passed else "Failed"}
+                                  for c in report.checks]), hide_index=True)
+    findings = report.findings
+    if findings:
+        with st.expander("Integrity findings"):
+            pages = max(1, (len(findings) + DETAIL_PAGE_SIZE - 1) // DETAIL_PAGE_SIZE)
+            page = int(st.number_input("Integrity findings page", min_value=1, max_value=pages,
+                       value=1, step=1, key=widget_key(state, "enhanced_integrity_page"))) if pages > 1 else 1
+            start = (page - 1) * DETAIL_PAGE_SIZE
+            st.dataframe(pd.DataFrame([
+                {"Severity": f.severity.value, "Code": f.code, "Source row": f.source_excel_row,
+                 "Source column": f.source_excel_column, "Destination row": f.destination_excel_row,
+                 "Destination column": f.destination_excel_column}
+                for f in findings[start:start + DETAIL_PAGE_SIZE]]), hide_index=True)
+    render_enhanced_export_controls(state)
+
+
 def render_results_screen(
     state: dict,
 ) -> None:
+
+    if state["configuration"].get("mapping_mode") == MAPPING_MODE_ENHANCED:
+        render_enhanced_results_screen(state)
+        return
 
     if not migration_context_is_current(state):
 
@@ -3270,7 +3808,10 @@ def render_general_migration() -> None:
 
         invalidate_export_results(state)
 
-        st.error(str(exc))
+        if state["configuration"].get("mapping_mode") == MAPPING_MODE_ENHANCED:
+            st.error("Enhanced Migration interface error. Reset this migration session and try again.")
+        else:
+            st.error(str(exc))
 
     except Exception:
 

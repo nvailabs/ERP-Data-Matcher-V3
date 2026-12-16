@@ -11,7 +11,7 @@ APP_NAME: Final[str] = "ERP Data Matcher"
 
 APP_SHORT_NAME: Final[str] = "ERP Matcher"
 
-APP_VERSION: Final[str] = "3.0.0"
+APP_VERSION: Final[str] = "3.1.0"
 
 APP_DESCRIPTION: Final[str] = (
     "A universal Excel data matching and value migration "
